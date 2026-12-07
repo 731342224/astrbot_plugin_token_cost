@@ -1,0 +1,584 @@
+"""Web API endpoints exposed via AstrBot Context.register_web_api."""
+
+from __future__ import annotations
+
+import csv
+import inspect
+import io
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from .attribution import ALL_DIMENSIONS
+from .pricing import load_pricing_config, save_pricing_config
+from .store import (
+    TurnStore,
+    aggregate_summary,
+    compute_time_windows,
+    enrich_turn_row,
+    fetch_native_row_by_id,
+    fetch_unmatched_native_rows,
+    resolve_timezone,
+)
+
+PLUGIN_NAME = "astrbot_plugin_token_cost"
+PLUGIN_VERSION = "1.5.0"
+
+
+def _collect_configured_models(context: Any) -> list[dict[str, str]]:
+    """Discover LLM models currently configured in AstrBot."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(model_name: str, provider_id: str, supplier: str) -> None:
+        m = str(model_name or "").strip()
+        if not m:
+            return
+        k = m.lower()
+        if k in seen:
+            return
+        seen.add(k)
+        out.append({"model": m, "provider_id": provider_id, "supplier": supplier})
+
+    try:
+        cfg = context.get_config() if context is not None and hasattr(context, "get_config") else None
+        if isinstance(cfg, dict):
+            sources = cfg.get("provider_sources")
+            source_by_id: dict[str, dict[str, Any]] = {}
+            if isinstance(sources, list):
+                for src in sources:
+                    if isinstance(src, dict) and str(src.get("id") or "").strip():
+                        source_by_id[str(src["id"]).strip()] = src
+
+            prov_list = cfg.get("provider")
+            if isinstance(prov_list, list):
+                for p in prov_list:
+                    if not isinstance(p, dict):
+                        continue
+                    if p.get("enable", True) is False:
+                        continue
+                    pid = str(p.get("id") or "").strip()
+                    sid = str(p.get("provider_source_id") or "").strip()
+                    src = source_by_id.get(sid, {})
+                    ptype = str(p.get("provider_type") or src.get("provider_type") or "").strip().lower()
+                    if ptype and ptype != "chat_completion":
+                        continue
+                    supplier = str(
+                        src.get("name")
+                        or src.get("display_name")
+                        or src.get("id")
+                        or p.get("provider_source_name")
+                        or sid
+                        or pid
+                    ).strip()
+                    mc = p.get("model_config")
+                    if not isinstance(mc, dict):
+                        mc = {}
+                    main_model = str(p.get("model") or mc.get("model") or "").strip()
+                    if main_model:
+                        _add(main_model, pid, supplier)
+                    ml = p.get("model_list")
+                    if ml is None:
+                        ml = mc.get("model_list")
+                    if isinstance(ml, list):
+                        for item in ml:
+                            if isinstance(item, str):
+                                _add(item, pid, supplier)
+                            elif isinstance(item, dict):
+                                if item.get("enable", True) is False:
+                                    continue
+                                m = str(item.get("model_name") or item.get("model") or "").strip()
+                                _add(m, pid, supplier)
+    except Exception:
+        pass
+
+    if not out and context is not None and hasattr(context, "get_all_providers"):
+        try:
+            for prov in context.get_all_providers() or []:
+                meta = prov.meta() if callable(getattr(prov, "meta", None)) else None
+                pid = str(getattr(meta, "id", "") or "")
+                m = str((prov.get_model() if callable(getattr(prov, "get_model", None)) else "") or getattr(meta, "model", "") or "").strip()
+                if m:
+                    _add(m, pid, pid)
+        except Exception:
+            pass
+
+    return out
+
+
+def _get_request() -> Any:
+    """Resolve active request object from astrbot.api.web or quart."""
+    try:
+        from astrbot.api.web import request
+
+        return request
+    except Exception:
+        from quart import request
+
+        return request
+
+
+def _get_query_param(req: Any, key: str, default: Any = "") -> Any:
+    """Read query param across AstrBot PluginRequest (.query) and Quart (.args)."""
+    query_obj = getattr(req, "query", None)
+    if query_obj is not None and hasattr(query_obj, "get"):
+        return query_obj.get(key, default)
+    args_obj = getattr(req, "args", None)
+    if args_obj is not None and hasattr(args_obj, "get"):
+        return args_obj.get(key, default)
+    return default
+
+
+async def _get_json_body(req: Any) -> Any:
+    """Read JSON body across AstrBot PluginRequest (await req.json()) and Quart (await req.json)."""
+    json_attr = getattr(req, "json", None)
+    if callable(json_attr):
+        try:
+            res = json_attr(default={})
+        except TypeError:
+            res = json_attr()
+        return await res if inspect.isawaitable(res) else res
+    if inspect.isawaitable(json_attr):
+        return await json_attr
+    return json_attr
+
+
+def _ok(data: Any) -> dict[str, Any]:
+    return {"success": True, "data": data}
+
+
+def _err(message: str) -> dict[str, Any]:
+    return {"success": False, "error": str(message)}
+
+
+class TokenCostWebApi:
+    """Encapsulates all REST API handlers for the Token Cost dashboard."""
+
+    def __init__(self, plugin: Any) -> None:
+        self.plugin = plugin
+
+    def register_routes(self) -> None:
+        """Register Web API routes with AstrBot Context."""
+        reg = self.plugin.context.register_web_api
+        prefix = f"/{PLUGIN_NAME}"
+        routes = [
+            (f"{prefix}/summary", self.api_summary, ["GET"], "Token cost summary and breakdown"),
+            (f"{prefix}/records", self.api_records, ["GET"], "Paginated conversation cost records"),
+            (
+                f"{prefix}/records/export",
+                self.api_export_records,
+                ["GET"],
+                "Export filtered conversation cost records as CSV",
+            ),
+            (
+                f"{prefix}/records/clear",
+                self.api_clear_records,
+                ["POST"],
+                "Clear all stored turn cost records",
+            ),
+            (
+                f"{prefix}/records/<record_id>",
+                self.api_record_detail,
+                ["GET"],
+                "Single conversation turn breakdown detail",
+            ),
+            (f"{prefix}/pricing", self.api_pricing, ["GET", "POST"], "Get or update model pricing"),
+        ]
+        for route, handler, methods, desc in routes:
+            reg(route, handler, methods, desc)
+
+    async def _combined_rows(
+        self,
+        start_utc: datetime | None,
+        end_utc: datetime | None,
+        *,
+        model: str | None = None,
+        umo: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        store: TurnStore = self.plugin.store
+        rows = await store.fetch_rows(
+            start_utc=start_utc,
+            end_utc=end_utc,
+            model=model,
+            umo=umo,
+            query=query,
+        )
+        earliest = await store.get_earliest_timestamp()
+        margin_start = (start_utc - timedelta(seconds=20)) if start_utc is not None else None
+        margin_end = (end_utc + timedelta(seconds=20)) if end_utc is not None else None
+        dedupe_turns = (
+            await store.fetch_rows(start_utc=margin_start, end_utc=margin_end)
+            if (model or umo or query or start_utc is not None or end_utc is not None)
+            else rows
+        )
+        native_rows = await fetch_unmatched_native_rows(
+            self.plugin.context,
+            dedupe_turns,
+            start_utc=start_utc,
+            end_utc=end_utc,
+            earliest_turn_at=earliest,
+        )
+        if native_rows:
+            filtered_native: list[dict[str, Any]] = []
+            q_lower = (query or "").strip().lower()
+            for r in native_rows:
+                if model and r.get("model") != model:
+                    continue
+                if umo and r.get("umo") != umo:
+                    continue
+                if q_lower:
+                    hay = " ".join(
+                        [
+                            str(r.get("model") or ""),
+                            str(r.get("umo") or ""),
+                            str(r.get("session_label") or ""),
+                        ]
+                    ).lower()
+                    if q_lower not in hay:
+                        continue
+                filtered_native.append(r)
+            rows = rows + filtered_native
+            rows.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return rows
+
+    async def api_summary(self, **kwargs: Any) -> dict[str, Any]:
+        """GET /summary?range=today|7d|30d|month|all"""
+        try:
+            req = _get_request()
+            range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
+            if range_key not in ("today", "7d", "30d", "month", "all"):
+                range_key = "7d"
+
+            tz = resolve_timezone(self.plugin.context)
+            now_utc = datetime.now(UTC)
+            start_utc, end_utc, prev_start, prev_end, bucket_mode = compute_time_windows(
+                range_key, now_utc=now_utc, tz=tz
+            )
+            rows = await self._combined_rows(start_utc, end_utc)
+            prev_rows: list[dict[str, Any]] = []
+            if prev_start is not None and prev_end is not None:
+                prev_rows = await self._combined_rows(prev_start, prev_end)
+
+            pricing_cfg = self.plugin.get_pricing_config()
+            agg = aggregate_summary(
+                rows,
+                prev_rows,
+                pricing_cfg,
+                bucket_mode=bucket_mode,
+                tz=tz,
+            )
+            agg["range"] = range_key
+            agg["currency"] = pricing_cfg["currency"]
+            agg["usd_to_cny"] = pricing_cfg["usd_to_cny"]
+            agg["retain_days"] = int(pricing_cfg.get("retain_days", 60))
+            agg["stored_records_count"] = await self.plugin.store.count_records()
+            agg["plugin_version"] = PLUGIN_VERSION
+            agg["timezone"] = str(tz)
+            agg["last_updated"] = now_utc.isoformat()
+            return _ok(agg)
+        except Exception as e:
+            return _err(f"加载总览数据失败: {e}")
+
+    async def api_records(self, **kwargs: Any) -> dict[str, Any]:
+        """GET /records?range=...&model=...&umo=...&q=...&page=1&page_size=25"""
+        try:
+            req = _get_request()
+            range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
+            model = str(_get_query_param(req, "model", "") or "").strip() or None
+            umo = str(_get_query_param(req, "umo", "") or "").strip() or None
+            query = str(_get_query_param(req, "q", "") or "").strip() or None
+            try:
+                page = max(1, int(_get_query_param(req, "page", 1)))
+            except (TypeError, ValueError):
+                page = 1
+            try:
+                page_size = min(100, max(5, int(_get_query_param(req, "page_size", 25))))
+            except (TypeError, ValueError):
+                page_size = 25
+
+            tz = resolve_timezone(self.plugin.context)
+            start_utc, end_utc, _, _, _ = compute_time_windows(range_key, tz=tz)
+
+            # Unfiltered rows in window supply filter dropdown options
+            all_window_rows = await self._combined_rows(start_utc, end_utc)
+            avail_models = sorted(
+                {str(r.get("model") or "unknown") for r in all_window_rows if r.get("model")}
+            )
+            session_map: dict[str, str] = {}
+            for r in all_window_rows:
+                u = str(r.get("umo") or "")
+                if u and u not in session_map:
+                    session_map[u] = str(r.get("session_label") or u)
+            avail_sessions = [{"umo": k, "label": v} for k, v in sorted(session_map.items())]
+
+            filtered_rows = (
+                await self._combined_rows(start_utc, end_utc, model=model, umo=umo, query=query)
+                if (model or umo or query)
+                else all_window_rows
+            )
+
+            total = len(filtered_rows)
+            offset = (page - 1) * page_size
+            page_slice = filtered_rows[offset : offset + page_size]
+
+            pricing_cfg = self.plugin.get_pricing_config()
+            items: list[dict[str, Any]] = []
+            for r in page_slice:
+                en = enrich_turn_row(r, pricing_cfg, tz=tz)
+                segments = [
+                    {
+                        "key": dim,
+                        "tokens": en["breakdown"][dim]["tokens"],
+                        "pct": en["breakdown"][dim]["pct"],
+                        "cost_usd": en["breakdown"][dim]["cost_usd"],
+                    }
+                    for dim in ALL_DIMENSIONS
+                    if en["breakdown"][dim]["tokens"] > 0
+                ]
+                items.append(
+                    {
+                        "id": en["id"],
+                        "created_at": en["created_at"],
+                        "umo": en["umo"],
+                        "session_label": en["session_label"],
+                        "model": en["model"],
+                        "prompt_preview": en["prompt_preview"],
+                        "input_other": en["input_other"],
+                        "input_cached": en["input_cached"],
+                        "cache_creation": en["cache_creation"],
+                        "input_total": en["input_total"],
+                        "output_total": en["output_total"],
+                        "output_reasoning": en["output_reasoning"],
+                        "total_tokens": en["total_tokens"],
+                        "cache_hit_rate": en["cache_hit_rate"],
+                        "cost_usd": en["cost_usd"],
+                        "cache_savings_usd": en["cache_savings_usd"],
+                        "priced": en["priced"],
+                        "matched_period": en["matched_period"],
+                        "has_attribution": en["has_attribution"],
+                        "is_native_legacy": en["is_native_legacy"],
+                        "source_type": en["source_type"],
+                        "agent_type": en["agent_type"],
+                        "plugin_injected_tokens": en["breakdown"]["plugin_injected"]["tokens"],
+                        "plugin_injected_cost_usd": en["breakdown"]["plugin_injected"]["cost_usd"],
+                        "segments": segments,
+                    }
+                )
+
+            return _ok(
+                {
+                    "items": items,
+                    "total": total,
+                    "page": page,
+                    "page_size": page_size,
+                    "available_models": avail_models,
+                    "available_sessions": avail_sessions,
+                    "currency": pricing_cfg["currency"],
+                    "usd_to_cny": pricing_cfg["usd_to_cny"],
+                    "retain_days": int(pricing_cfg.get("retain_days", 60)),
+                    "stored_records_count": await self.plugin.store.count_records(),
+                }
+            )
+        except Exception as e:
+            return _err(f"加载对话明细失败: {e}")
+
+    async def api_export_records(self, **kwargs: Any) -> dict[str, Any]:
+        """GET /records/export?range=...&model=...&umo=...&q=...&currency=..."""
+        try:
+            req = _get_request()
+            range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
+            if range_key not in ("today", "7d", "30d", "month", "all"):
+                range_key = "7d"
+            model = str(_get_query_param(req, "model", "") or "").strip() or None
+            umo = str(_get_query_param(req, "umo", "") or "").strip() or None
+            query = str(_get_query_param(req, "q", "") or "").strip() or None
+
+            pricing_cfg = self.plugin.get_pricing_config()
+            req_currency = str(
+                _get_query_param(req, "currency", pricing_cfg.get("currency", "CNY")) or "CNY"
+            ).upper()
+            target_currency = "USD" if req_currency == "USD" else "CNY"
+            usd_to_cny = float(pricing_cfg.get("usd_to_cny", 7.2) or 7.2)
+
+            tz = resolve_timezone(self.plugin.context)
+            start_utc, end_utc, _, _, _ = compute_time_windows(range_key, tz=tz)
+            rows = await self._combined_rows(start_utc, end_utc, model=model, umo=umo, query=query)
+
+            from .store import parse_iso_utc
+
+            def _fmt_cost(val_usd: float | None) -> str:
+                if val_usd is None:
+                    return ""
+                converted = float(val_usd) * (usd_to_cny if target_currency == "CNY" else 1.0)
+                return f"{converted:.6f}"
+
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(
+                [
+                    "ID",
+                    "时间",
+                    "会话",
+                    "模型",
+                    "来源",
+                    "总Token",
+                    "输入(未命中)",
+                    "缓存命中",
+                    "缓存写入",
+                    "总输出",
+                    "深度思考",
+                    "缓存命中率(%)",
+                    "插件注入Token",
+                    f"插件注入花费({target_currency})",
+                    f"总花费({target_currency})",
+                    f"缓存节省({target_currency})",
+                    "分时规则",
+                    "消息摘要",
+                ]
+            )
+            for r in rows:
+                en = enrich_turn_row(r, pricing_cfg, tz=tz)
+                dt = parse_iso_utc(en.get("created_at"))
+                time_str = (
+                    dt.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+                    if dt is not None
+                    else str(en.get("created_at") or "")
+                )
+                src = str(en.get("source_type") or "")
+                src_label = (
+                    "插件主链路"
+                    if src == "main_chat"
+                    else ("插件后台调用" if src == "plugin_bg" else "原生历史")
+                )
+                mp = en.get("matched_period")
+                period_name = mp.get("name", "") if isinstance(mp, dict) else ""
+                plug_dim = (en.get("breakdown") or {}).get("plugin_injected") or {}
+                writer.writerow(
+                    [
+                        en.get("id"),
+                        time_str,
+                        en.get("session_label") or en.get("umo") or "",
+                        en.get("model") or "",
+                        src_label,
+                        int(en.get("total_tokens") or 0),
+                        int(en.get("input_other") or 0),
+                        int(en.get("input_cached") or 0),
+                        int(en.get("cache_creation") or 0),
+                        int(en.get("output_total") or 0),
+                        int(en.get("output_reasoning") or 0),
+                        f"{float(en.get('cache_hit_rate') or 0.0):.2f}",
+                        int(plug_dim.get("tokens") or 0),
+                        _fmt_cost(plug_dim.get("cost_usd")),
+                        _fmt_cost(en.get("cost_usd")) if en.get("priced") else "",
+                        _fmt_cost(en.get("cache_savings_usd")) if en.get("priced") else "",
+                        period_name,
+                        str(en.get("prompt_preview") or "").replace("\r", " ").replace("\n", " "),
+                    ]
+                )
+
+            csv_content = "\ufeff" + buf.getvalue()
+            filename = f"astrbot_token_cost_{range_key}_{datetime.now(tz).strftime('%Y%m%d_%H%M%S')}.csv"
+            return _ok({"filename": filename, "csv": csv_content, "count": len(rows)})
+        except Exception as e:
+            return _err(f"导出对话记录失败: {e}")
+
+    async def api_clear_records(self, **kwargs: Any) -> dict[str, Any]:
+        """POST /records/clear {confirm: true}"""
+        try:
+            req = _get_request()
+            body = await _get_json_body(req)
+            if not isinstance(body, dict) or body.get("confirm") is not True:
+                return _err("清空操作需要 confirm=true 二次确认")
+            deleted = await self.plugin.store.clear_all_records()
+            return _ok({"deleted": deleted})
+        except Exception as e:
+            return _err(f"清空对话记录失败: {e}")
+
+    async def api_record_detail(self, record_id: Any = None, **kwargs: Any) -> dict[str, Any]:
+        """GET /records/<record_id>"""
+        try:
+            raw_id = record_id if record_id is not None else kwargs.get("record_id")
+            if raw_id is None:
+                path_params = getattr(_get_request(), "path_params", None)
+                if isinstance(path_params, dict):
+                    raw_id = path_params.get("record_id")
+            try:
+                rid = int(str(raw_id))
+            except (TypeError, ValueError):
+                return _err("无效的记录 ID")
+
+            row: dict[str, Any] | None = None
+            if rid > 0:
+                row = await self.plugin.store.fetch_record_by_id(rid)
+            else:
+                row = await fetch_native_row_by_id(self.plugin.context, rid)
+                if row is not None:
+                    earliest = await self.plugin.store.get_earliest_timestamp()
+                    from .store import parse_iso_utc
+
+                    dt_row = parse_iso_utc(row.get("created_at"))
+                    if earliest is not None and dt_row is not None and dt_row < earliest:
+                        row["source_type"] = "legacy"
+                        row["is_native_legacy"] = True
+
+            if row is None:
+                return _err("未找到该对话记录")
+
+            pricing_cfg = self.plugin.get_pricing_config()
+            tz = resolve_timezone(self.plugin.context)
+            enriched = enrich_turn_row(row, pricing_cfg, tz=tz)
+            enriched["currency"] = pricing_cfg["currency"]
+            enriched["usd_to_cny"] = pricing_cfg["usd_to_cny"]
+            return _ok(enriched)
+        except Exception as e:
+            return _err(f"加载记录详情失败: {e}")
+
+    async def api_pricing(self, **kwargs: Any) -> dict[str, Any]:
+        """GET /pricing or POST /pricing"""
+        try:
+            req = _get_request()
+            method = str(getattr(req, "method", "GET") or "GET").upper()
+            if method == "POST":
+                body = await _get_json_body(req)
+                if not isinstance(body, dict):
+                    return _err("请求体格式错误")
+                current = self.plugin.get_pricing_config()
+                merged = {
+                    "currency": body.get("currency", current["currency"]),
+                    "usd_to_cny": body.get("usd_to_cny", current["usd_to_cny"]),
+                    "retain_days": body.get("retain_days", current.get("retain_days", 60)),
+                    "custom_pricing": body.get("custom_pricing", current["custom_pricing"]),
+                }
+                saved = save_pricing_config(self.plugin.data_dir, merged)
+                self.plugin.pricing_cfg = saved
+                retain = int(saved.get("retain_days", 0))
+                if retain > 0:
+                    await self.plugin.store.prune_older_than(retain)
+                return _ok(saved)
+
+            pricing_cfg = load_pricing_config(
+                self.plugin.data_dir, getattr(self.plugin, "config", None)
+            )
+            self.plugin.pricing_cfg = pricing_cfg
+            observed = await self.plugin.store.list_observed_models()
+            native_rows = await fetch_unmatched_native_rows(
+                self.plugin.context, [], start_utc=None, end_utc=None, earliest_turn_at=None
+            )
+            observed_set = set(observed) | {
+                str(r.get("model") or "") for r in native_rows if r.get("model")
+            }
+            configured_models = _collect_configured_models(self.plugin.context)
+            stored_count = await self.plugin.store.count_records()
+            return _ok(
+                {
+                    "currency": pricing_cfg["currency"],
+                    "usd_to_cny": pricing_cfg["usd_to_cny"],
+                    "retain_days": int(pricing_cfg.get("retain_days", 60)),
+                    "stored_records_count": stored_count,
+                    "custom_pricing": pricing_cfg["custom_pricing"],
+                    "configured_models": configured_models,
+                    "observed_models": sorted(observed_set),
+                }
+            )
+        except Exception as e:
+            return _err(f"单价配置操作失败: {e}")

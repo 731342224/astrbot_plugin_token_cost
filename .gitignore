@@ -1,0 +1,27 @@
+# Node / Frontend build caches
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime databases & archives
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.zip
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Note: views/dashboard/ IS intentionally tracked so AstrBot can load built UI assets directly.

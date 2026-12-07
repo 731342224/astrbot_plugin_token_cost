@@ -1,0 +1,400 @@
+"""End-to-end tests for Main lifecycle, read-only hooks, /cost command, and Web API handlers."""
+
+from __future__ import annotations
+
+import inspect
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+
+def _install_astrbot_stubs() -> None:
+    """Install lightweight AstrBot & Quart stubs so Main/WebApi can run in pure unittest."""
+    if "astrbot" in sys.modules:
+        return
+
+    astrbot_mod = types.ModuleType("astrbot")
+    astrbot_mod.logger = SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+    )
+
+    api_mod = types.ModuleType("astrbot.api")
+    event_mod = types.ModuleType("astrbot.api.event")
+    provider_mod = types.ModuleType("astrbot.api.provider")
+    star_mod = types.ModuleType("astrbot.api.star")
+    web_mod = types.ModuleType("astrbot.api.web")
+
+    class _Filter:
+        @staticmethod
+        def on_llm_request(priority: int = 0):
+            return lambda fn: fn
+
+        @staticmethod
+        def on_llm_response():
+            return lambda fn: fn
+
+        @staticmethod
+        def command(name: str):
+            return lambda fn: fn
+
+    class _Star:
+        def __init__(self, context):
+            self.context = context
+
+        def get_data_dir(self):
+            return getattr(self, "_stub_data_dir", Path(tempfile.gettempdir()) / "astrbot_stub")
+
+    class _StarTools:
+        _dir: Path | None = None
+
+        @classmethod
+        def get_data_dir(cls):
+            return cls._dir
+
+    class _AstrMessageEvent:
+        pass
+
+    class _ProviderRequest:
+        pass
+
+    class _LLMResponse:
+        pass
+
+    class _Context:
+        pass
+
+    event_mod.filter = _Filter
+    event_mod.AstrMessageEvent = _AstrMessageEvent
+    provider_mod.ProviderRequest = _ProviderRequest
+    provider_mod.LLMResponse = _LLMResponse
+    star_mod.Star = _Star
+    star_mod.Context = _Context
+    star_mod.StarTools = _StarTools
+    web_mod.request = SimpleNamespace(query={}, path_params={}, method="GET", json=None)
+
+    core_mod = types.ModuleType("astrbot.core")
+    core_star_mod = types.ModuleType("astrbot.core.star")
+    core_star_star_mod = types.ModuleType("astrbot.core.star.star")
+    core_star_handler_mod = types.ModuleType("astrbot.core.star.star_handler")
+
+    class _RegistryStub:
+        def __init__(self) -> None:
+            self._items: list[Any] = []
+
+        def get_handlers_by_event_type(self, ev_type: Any, plugins_name: Any = None) -> list[Any]:
+            return list(self._items)
+
+    core_star_star_mod.star_map = {}
+    core_star_handler_mod.EventType = SimpleNamespace(OnLLMRequestEvent="OnLLMRequestEvent")
+    core_star_handler_mod.star_handlers_registry = _RegistryStub()
+
+    sys.modules["astrbot"] = astrbot_mod
+    sys.modules["astrbot.api"] = api_mod
+    sys.modules["astrbot.api.event"] = event_mod
+    sys.modules["astrbot.api.provider"] = provider_mod
+    sys.modules["astrbot.api.star"] = star_mod
+    sys.modules["astrbot.api.web"] = web_mod
+    sys.modules["astrbot.core"] = core_mod
+    sys.modules["astrbot.core.star"] = core_star_mod
+    sys.modules["astrbot.core.star.star"] = core_star_star_mod
+    sys.modules["astrbot.core.star.star_handler"] = core_star_handler_mod
+
+
+_install_astrbot_stubs()
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from astrbot.api import star as stub_star, web as stub_web
+from astrbot.core.star import star as stub_core_star, star_handler as stub_core_handler
+from astrbot_plugin_token_cost.main import Main
+
+
+class _FakeContext:
+    def __init__(self) -> None:
+        self.routes: list[tuple] = []
+
+    def register_web_api(self, route, handler, methods, desc):
+        self.routes.append((route, handler, methods, desc))
+
+    def get_config(self):
+        return {
+            "timezone": "Asia/Shanghai",
+            "provider_sources": [
+                {"id": "src_ds", "name": "DeepSeek Official", "provider_type": "chat_completion"},
+                {"id": "src_tts", "name": "TTS", "provider_type": "text_to_speech"},
+            ],
+            "provider": [
+                {
+                    "id": "p_ds",
+                    "enable": True,
+                    "provider_source_id": "src_ds",
+                    "model": "deepseek-flash",
+                    "model_list": [
+                        {"model_name": "mimo-v2.6-pro", "enable": True},
+                        {"model_name": "disabled-model", "enable": False},
+                    ],
+                },
+                {
+                    "id": "p_disabled",
+                    "enable": False,
+                    "model": "should-not-appear",
+                },
+                {
+                    "id": "p_tts",
+                    "enable": True,
+                    "provider_source_id": "src_tts",
+                    "model": "edge-tts",
+                },
+            ],
+        }
+
+    def get_using_provider(self, umo=None):
+        return SimpleNamespace(
+            meta=lambda: SimpleNamespace(id="prov_1", model="claude-sonnet-4.6"),
+            get_model=lambda: "claude-sonnet-4.6",
+        )
+
+
+class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hooks_command_and_web_apis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_star.StarTools._dir = Path(tmp)
+            # Register two third-party plugin OnLLMRequestEvent handlers to test per-plugin attribution
+            async def _mem_hook(ev, r):
+                r.system_prompt += "\n[长期记忆] 用户偏好简洁回答。"
+
+            async def _kb_hook(ev, r):
+                r.extra_user_content_parts.append(
+                    SimpleNamespace(type="text", text="知识库检索到三条相关文档片段用于回答。")
+                )
+
+            h_mem = SimpleNamespace(
+                handler_module_path="packages.astrbot_plugin_memory.main",
+                handler=_mem_hook,
+            )
+            h_kb = SimpleNamespace(
+                handler_module_path="packages.astrbot_plugin_kb.main",
+                handler=_kb_hook,
+            )
+            stub_core_star.star_map.clear()
+            stub_core_star.star_map["packages.astrbot_plugin_memory.main"] = SimpleNamespace(
+                name="astrbot_plugin_memory", display_name="长期记忆助手"
+            )
+            stub_core_star.star_map["packages.astrbot_plugin_kb.main"] = SimpleNamespace(
+                name="astrbot_plugin_kb", display_name="知识库 RAG"
+            )
+            stub_core_handler.star_handlers_registry._items = [h_mem, h_kb]
+
+            ctx = _FakeContext()
+            plugin = Main(ctx, {"currency": "CNY", "usd_to_cny": 7.2, "retain_days": 30})
+            await plugin.initialize()
+            try:
+                # Verify 6 routes registered with plugin prefix and static export/clear before <record_id>
+                self.assertEqual(len(ctx.routes), 6)
+                self.assertTrue(all(r[0].startswith("/astrbot_plugin_token_cost/") for r in ctx.routes))
+                paths = [r[0] for r in ctx.routes]
+                self.assertLess(
+                    paths.index("/astrbot_plugin_token_cost/records/export"),
+                    paths.index("/astrbot_plugin_token_cost/records/<record_id>"),
+                )
+                self.assertLess(
+                    paths.index("/astrbot_plugin_token_cost/records/clear"),
+                    paths.index("/astrbot_plugin_token_cost/records/<record_id>"),
+                )
+
+                # Verify hooks are strict async coroutines (not async generators), including wrapped handlers
+                self.assertFalse(inspect.isasyncgenfunction(plugin.on_llm_request_head))
+                self.assertFalse(inspect.isasyncgenfunction(plugin.on_llm_request_tail))
+                self.assertFalse(inspect.isasyncgenfunction(plugin.on_llm_response))
+                self.assertTrue(inspect.iscoroutinefunction(h_mem.handler))
+                self.assertTrue(inspect.iscoroutinefunction(h_kb.handler))
+
+                # Simulate head -> wrapped plugin hooks -> tail -> response
+                event = SimpleNamespace(
+                    unified_msg_origin="aiocqhttp:GroupMessage:123456",
+                    plain_result=lambda txt: txt,
+                )
+                req = SimpleNamespace(
+                    prompt="测试一下全链路面板",
+                    image_urls=[],
+                    audio_urls=[],
+                    system_prompt="你是测试助手",
+                    contexts=[{"role": "user", "content": "你好"}],
+                    func_tool=None,
+                    extra_user_content_parts=[],
+                    model="claude-sonnet-4.6",
+                )
+
+                await plugin.on_llm_request_head(event, req)
+                await h_mem.handler(event, req)
+                await h_kb.handler(event, req)
+                await plugin.on_llm_request_tail(event, req)
+
+                resp = SimpleNamespace(
+                    usage=SimpleNamespace(input_other=500, input_cached=1000, output=200),
+                    raw_completion=SimpleNamespace(
+                        model="claude-sonnet-4.6",
+                        usage={"completion_tokens_details": {"reasoning_tokens": 50}},
+                    ),
+                )
+                await plugin.on_llm_response(event, resp)
+
+                # Fail-open check with broken objects
+                await plugin.on_llm_request_head(None, None)  # type: ignore[arg-type]
+                await plugin.on_llm_response(None, None)  # type: ignore[arg-type]
+
+                # Test /cost command
+                cmd_outputs = [out async for out in plugin.cmd_cost(event, "today")]
+                self.assertEqual(len(cmd_outputs), 1)
+                self.assertIn("Token 花费统计", cmd_outputs[0])
+                self.assertIn("claude-sonnet-4.6", cmd_outputs[0])
+
+                # Test Web API summary using AstrBot 4.30 PluginRequest shape (.query, no .args)
+                stub_web.request = SimpleNamespace(query={"range": "today"}, method="GET")
+                summary_res = await plugin.web_api.api_summary()
+                self.assertTrue(summary_res["success"])
+                self.assertEqual(summary_res["data"]["plugin_version"], "1.5.0")
+                self.assertEqual(summary_res["data"]["kpis"]["calls"], 1)
+                self.assertGreater(
+                    summary_res["data"]["global_breakdown"]["dimensions"]["plugin_injected"]["tokens"],
+                    0,
+                )
+                summary_plugs = summary_res["data"]["global_breakdown"]["plugin_injected_by_plugin"]
+                self.assertEqual(
+                    {p["display_name"] for p in summary_plugs},
+                    {"长期记忆助手", "知识库 RAG"},
+                )
+
+                # Test Quart fallback (.args) also works
+                stub_web.request = SimpleNamespace(args={"range": "today"}, method="GET")
+                summary_quart = await plugin.web_api.api_summary()
+                self.assertTrue(summary_quart["success"])
+
+                # Test Web API records list & detail (including path_params fallback)
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "page": "1"}, method="GET"
+                )
+                rec_res = await plugin.web_api.api_records()
+                self.assertTrue(rec_res["success"])
+                self.assertEqual(rec_res["data"]["total"], 1)
+                self.assertIn("cache_hit_rate", rec_res["data"]["items"][0])
+                rec_id = rec_res["data"]["items"][0]["id"]
+
+                stub_web.request = SimpleNamespace(
+                    query={}, path_params={"record_id": str(rec_id)}, method="GET"
+                )
+                detail_res = await plugin.web_api.api_record_detail()
+                self.assertTrue(detail_res["success"])
+                self.assertEqual(detail_res["data"]["breakdown"]["output_reasoning"]["tokens"], 50)
+                self.assertGreater(
+                    detail_res["data"]["plugin_injected_sub"]["injected_extra"]["tokens"], 0
+                )
+                by_plug = detail_res["data"]["plugin_injected_by_plugin"]
+                self.assertEqual(
+                    {p["display_name"] for p in by_plug},
+                    {"长期记忆助手", "知识库 RAG"},
+                )
+
+                # Test Web API pricing POST (with periods + retain_days) + GET (configured_models)
+                async def _json_method(default=None):
+                    return {
+                        "currency": "USD",
+                        "usd_to_cny": 7.1,
+                        "retain_days": 90,
+                        "custom_pricing": {
+                            "deepseek-flash": {
+                                "input": 1.0,
+                                "input_cached": 0.1,
+                                "cache_creation": 1.25,
+                                "output": 2.0,
+                                "currency": "CNY",
+                                "periods": [
+                                    {
+                                        "id": "p1",
+                                        "name": "夜间半价",
+                                        "start": "00:00",
+                                        "end": "08:00",
+                                        "mode": "multiplier",
+                                        "multiplier": 0.5,
+                                    }
+                                ],
+                            }
+                        },
+                    }
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_json_method)
+                post_res = await plugin.web_api.api_pricing()
+                self.assertTrue(post_res["success"])
+                self.assertEqual(post_res["data"]["currency"], "USD")
+                self.assertEqual(post_res["data"]["retain_days"], 90)
+
+                stub_web.request = SimpleNamespace(query={}, method="GET")
+                get_res = await plugin.web_api.api_pricing()
+                self.assertTrue(get_res["success"])
+                self.assertNotIn("builtin_pricing", get_res["data"])
+                self.assertIn("deepseek-flash", get_res["data"]["custom_pricing"])
+                self.assertEqual(
+                    get_res["data"]["custom_pricing"]["deepseek-flash"]["cache_creation"], 1.25
+                )
+                self.assertIn("claude-sonnet-4.6", get_res["data"]["observed_models"])
+                configured_names = {m["model"] for m in get_res["data"]["configured_models"]}
+                self.assertEqual(configured_names, {"deepseek-flash", "mimo-v2.6-pro"})
+
+                # Partial POST /pricing with only retain_days (from RecordsView) must preserve custom_pricing
+                async def _retain_only(default=None):
+                    return {"retain_days": 30}
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_retain_only)
+                retain_res = await plugin.web_api.api_pricing()
+                self.assertTrue(retain_res["success"])
+                self.assertEqual(retain_res["data"]["retain_days"], 30)
+                self.assertIn("deepseek-flash", retain_res["data"]["custom_pricing"])
+
+                # Export filtered records as UTF-8 BOM CSV
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "currency": "CNY"}, method="GET"
+                )
+                export_res = await plugin.web_api.api_export_records()
+                self.assertTrue(export_res["success"])
+                self.assertEqual(export_res["data"]["count"], 1)
+                self.assertTrue(export_res["data"]["filename"].endswith(".csv"))
+                csv_text = export_res["data"]["csv"]
+                self.assertTrue(csv_text.startswith("\ufeffID,时间,会话,模型"))
+                self.assertIn("claude-sonnet-4.6", csv_text)
+
+                # Clear records requires confirm=True
+                async def _clear_no_confirm(default=None):
+                    return {"confirm": False}
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_clear_no_confirm)
+                clear_fail = await plugin.web_api.api_clear_records()
+                self.assertFalse(clear_fail["success"])
+                self.assertEqual(await plugin.store.count_records(), 1)
+
+                async def _clear_confirmed(default=None):
+                    return {"confirm": True}
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_clear_confirmed)
+                clear_ok = await plugin.web_api.api_clear_records()
+                self.assertTrue(clear_ok["success"])
+                self.assertEqual(clear_ok["data"]["deleted"], 1)
+                self.assertEqual(await plugin.store.count_records(), 0)
+            finally:
+                await plugin.terminate()
+                # Verify wrapped handlers were cleanly restored to originals
+                self.assertIs(h_mem.handler, _mem_hook)
+                self.assertIs(h_kb.handler, _kb_hook)
+                stub_core_handler.star_handlers_registry._items = []
+                stub_core_star.star_map.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

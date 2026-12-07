@@ -1,0 +1,11 @@
+[project]
+name = "astrbot_plugin_token_cost"
+version = "1.5.0"
+description = "Lightweight Token cost & full-chain attribution dashboard plugin for AstrBot"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/731342224/astrbot_plugin_token_cost"
