@@ -1,10 +1,12 @@
 export type CurrencyCode = "CNY" | "USD";
 export type TimeRangeKey = "today" | "7d" | "30d" | "month" | "all";
-export type TabKey = "overview" | "records" | "pricing";
+export type TabKey = "overview" | "plugins" | "records" | "pricing";
+export type AllocationMode = "prefix_cache" | "proportional";
 
 export type BreakdownDimensionKey =
   | "user_text"
   | "user_media"
+  | "knowledge_base"
   | "plugin_injected"
   | "history_chat"
   | "history_tool"
@@ -16,6 +18,7 @@ export type BreakdownDimensionKey =
 export type PluginSubDimensionKey =
   | "injected_system"
   | "injected_extra"
+  | "injected_prompt"
   | "injected_tools"
   | "injected_history";
 
@@ -35,7 +38,7 @@ export const BREAKDOWN_META: DimensionMeta[] = [
     shortLabel: "用户输入",
     group: "input",
     color: "#3B82F6",
-    description: "本轮发送的文字 Prompt",
+    description: "本轮用户原始发送的文字 Prompt",
   },
   {
     key: "user_media",
@@ -44,6 +47,14 @@ export const BREAKDOWN_META: DimensionMeta[] = [
     group: "input",
     color: "#06B6D4",
     description: "本轮附带的图片与音频输入开销",
+  },
+  {
+    key: "knowledge_base",
+    label: "知识库检索 (RAG)",
+    shortLabel: "知识库",
+    group: "input",
+    color: "#0EA5E9",
+    description: "内置知识库检索片段与 KB 工具召回上下文",
   },
   {
     key: "plugin_injected",
@@ -75,7 +86,7 @@ export const BREAKDOWN_META: DimensionMeta[] = [
     shortLabel: "基础人设",
     group: "input",
     color: "#64748B",
-    description: "插件注入前原有的 Persona 与 System Prompt",
+    description: "插件注入前原有的 Persona 与框架系统上下文",
   },
   {
     key: "tools_base",
@@ -112,8 +123,9 @@ export const PLUGIN_SUB_META: Array<{
   label: string;
   desc: string;
 }> = [
-  { key: "injected_extra", label: "附加块 Extra", desc: "记忆、RAG 检索、时间、搜索结果等" },
+  { key: "injected_extra", label: "附加块 Extra", desc: "记忆、时间、搜索结果等附加内容块" },
   { key: "injected_system", label: "System 注入", desc: "插件向系统提示词追加的指令或规则" },
+  { key: "injected_prompt", label: "Prompt 改写注入", desc: "插件直接向用户输入文本前后拼接的上下文" },
   { key: "injected_history", label: "历史上下文注入", desc: "插件额外改写或插入的历史消息" },
   { key: "injected_tools", label: "动态工具注入", desc: "插件临时挂载的工具/MCP Schema" },
 ];
@@ -154,17 +166,85 @@ export interface ConfiguredModelInfo {
   supplier: string;
 }
 
+export interface PluginChannels {
+  system: number;
+  extra: number;
+  prompt?: number;
+  tools: number;
+  history: number;
+}
+
 export interface PluginInjectionEntry {
   name: string;
   display_name: string;
   tokens: number;
   cost_usd: number | null;
   pct: number;
-  channels: {
-    system: number;
-    extra: number;
-    tools: number;
-    history: number;
+  channels: PluginChannels;
+}
+
+export interface PluginSummaryStat {
+  name: string;
+  display_name: string;
+  calls: number;
+  tokens: number;
+  avg_tokens: number;
+  cost_usd: number | null;
+  avg_cost_usd: number | null;
+  pct: number;
+  share_of_plugins_pct: number;
+  channels: PluginChannels;
+}
+
+export interface PluginTurnItem {
+  id: number;
+  created_at: string;
+  umo: string;
+  session_label: string;
+  model: string;
+  prompt_preview: string;
+  turn_total_tokens: number;
+  turn_cost_usd: number | null;
+  plugin_tokens: number;
+  plugin_cost_usd: number | null;
+  plugin_pct_of_turn: number;
+  channels: PluginChannels;
+  matched_period?: MatchedPeriodInfo | null;
+}
+
+export interface PluginTrendPoint {
+  bucket: string;
+  label: string;
+  total_dialogue_cost_usd: number;
+  total_plugin_cost_usd: number;
+  total_plugin_tokens: number;
+  selected_plugin_cost_usd: number;
+  selected_plugin_tokens: number;
+  calls: number;
+}
+
+export interface PluginsResponse {
+  range: TimeRangeKey;
+  currency: CurrencyCode;
+  usd_to_cny: number;
+  allocation_mode: AllocationMode;
+  summary: {
+    total_dialogue_cost_usd: number;
+    total_dialogue_tokens: number;
+    total_calls: number;
+    plugin_total_cost_usd: number;
+    plugin_total_tokens: number;
+    plugin_share_pct: number;
+    active_plugins_count: number;
+  };
+  trend: PluginTrendPoint[];
+  plugins: PluginSummaryStat[];
+  selected_plugin: string;
+  records: {
+    items: PluginTurnItem[];
+    total: number;
+    page: number;
+    page_size: number;
   };
 }
 
@@ -226,6 +306,8 @@ export interface SummaryResponse {
   currency: CurrencyCode;
   usd_to_cny: number;
   retain_days?: number;
+  record_prompt_preview?: boolean;
+  allocation_mode?: AllocationMode;
   stored_records_count?: number;
   plugin_version?: string;
   timezone: string;
@@ -297,6 +379,7 @@ export interface TurnRecordDetail extends TurnRecordItem {
   price_source: "custom" | "unpriced";
   matched_key: string | null;
   price_used: PriceRule | null;
+  allocation_mode?: AllocationMode;
   breakdown: Record<BreakdownDimensionKey, BreakdownItem>;
   plugin_injected_sub: Record<PluginSubDimensionKey, BreakdownItem>;
   plugin_injected_by_plugin?: PluginInjectionEntry[];
@@ -317,6 +400,8 @@ export interface PricingResponse {
   currency: CurrencyCode;
   usd_to_cny: number;
   retain_days: number;
+  record_prompt_preview: boolean;
+  allocation_mode: AllocationMode;
   stored_records_count: number;
   custom_pricing: Record<string, PriceRule>;
   configured_models: ConfiguredModelInfo[];

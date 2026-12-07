@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import functools
 import inspect
 from pathlib import Path
 import time
 from typing import Any
 
-from astrbot import logger
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
@@ -23,7 +24,6 @@ from .store import (
     TurnStore,
     aggregate_summary,
     compute_time_windows,
-    fetch_unmatched_native_rows,
     format_session_label,
     resolve_timezone,
 )
@@ -62,13 +62,13 @@ class Main(Star):
 
     def _retain_days(self) -> int:
         try:
-            raw = self.pricing_cfg.get("retain_days", self.config.get("retain_days", 60))
+            raw = self.pricing_cfg.get("retain_days", 60)
             return max(0, int(raw))
         except (TypeError, ValueError):
             return 60
 
     def _record_prompt_preview(self) -> bool:
-        return bool(self.config.get("record_prompt_preview", True))
+        return bool(self.pricing_cfg.get("record_prompt_preview", True))
 
     def _resolve_plugin_identity(self, module_path: str) -> tuple[str, str]:
         """Resolve (plugin_name, display_name) for a Star handler module path."""
@@ -94,6 +94,86 @@ class Main(Star):
         fallback = parts[-1] if parts else "unknown_plugin"
         return fallback, fallback
 
+    @staticmethod
+    def _extract_event_and_req(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, Any]:
+        """Locate (event, req) regardless of whether handler is bound or unbound."""
+        event = kwargs.get("event")
+        req = kwargs.get("req") or kwargs.get("request")
+        if event is not None and req is not None:
+            return event, req
+        for arg in args:
+            if arg is None:
+                continue
+            if req is None and (
+                hasattr(arg, "prompt")
+                or hasattr(arg, "system_prompt")
+                or hasattr(arg, "extra_user_content_parts")
+            ):
+                req = arg
+                continue
+            if event is None and (
+                hasattr(arg, "unified_msg_origin")
+                or hasattr(arg, "session_id")
+                or hasattr(arg, "plain_result")
+            ):
+                event = arg
+        return event, req
+
+    @staticmethod
+    def _record_plugin_delta(
+        event: Any,
+        req: Any,
+        before: dict[str, int] | None,
+        plugin_name: str,
+        display_name: str,
+    ) -> None:
+        """Compute and attribute context delta for a single wrapped plugin handler."""
+        try:
+            if before is None or req is None or event is None:
+                return
+            after = snapshot_request(req)
+            d_sys = max(0, after["system"] - before["system"])
+            d_kb_extra = max(0, after["kb_extra"] - before["kb_extra"])
+            d_extra = max(0, after["extra"] - before["extra"]) + d_kb_extra
+            d_prompt = max(0, after["user_text"] - before["user_text"])
+            d_tools = max(0, after["tools"] - before["tools"])
+            d_hist = max(
+                0,
+                (after["history_chat"] + after["history_tool"])
+                - (before["history_chat"] + before["history_tool"]),
+            )
+            d_total = d_sys + d_extra + d_prompt + d_tools + d_hist
+            if d_total <= 0:
+                return
+            if d_kb_extra > 0:
+                cur_pkb = int(getattr(event, "_token_cost_plugin_kb_extra", 0) or 0)
+                event._token_cost_plugin_kb_extra = cur_pkb + d_kb_extra
+            bucket = getattr(event, "_token_cost_by_plugin", None)
+            if not isinstance(bucket, dict):
+                bucket = {}
+                event._token_cost_by_plugin = bucket
+            item = bucket.setdefault(
+                plugin_name,
+                {
+                    "name": plugin_name,
+                    "display_name": display_name,
+                    "total": 0,
+                    "system": 0,
+                    "extra": 0,
+                    "prompt": 0,
+                    "tools": 0,
+                    "history": 0,
+                },
+            )
+            item["total"] += d_total
+            item["system"] += d_sys
+            item["extra"] += d_extra
+            item["prompt"] += d_prompt
+            item["tools"] += d_tools
+            item["history"] += d_hist
+        except Exception:
+            pass
+
     def _ensure_plugin_hooks_wrapped(self) -> None:
         """Non-invasively wrap OnLLMRequestEvent handlers to measure per-plugin injection."""
         try:
@@ -116,6 +196,7 @@ class Main(Star):
                 if (
                     mod_path == own_mod
                     or "astrbot_plugin_token_cost" in mod_path
+                    or "astrbot.core.knowledge_base" in mod_path
                     or (own_mod and mod_path.endswith(own_mod))
                 ):
                     continue
@@ -124,68 +205,65 @@ class Main(Star):
                     continue
 
                 plugin_name, display_name = self._resolve_plugin_identity(mod_path)
+                recorder = self._record_plugin_delta
+                extractor = self._extract_event_and_req
 
-                async def _instrumented(
-                    event: Any,
-                    req: Any,
-                    *args: Any,
-                    _orig: Any = orig,
-                    _pname: str = plugin_name,
-                    _dname: str = display_name,
-                    **kwargs: Any,
-                ) -> Any:
-                    before: dict[str, int] | None = None
-                    try:
-                        if req is not None:
-                            before = snapshot_request(req)
-                    except Exception:
-                        before = None
+                if inspect.isasyncgenfunction(orig):
 
-                    res = _orig(event, req, *args, **kwargs)
-                    if inspect.isawaitable(res):
-                        res = await res
+                    @functools.wraps(orig)
+                    async def _instrumented_gen(
+                        *args: Any,
+                        _orig: Any = orig,
+                        _pname: str = plugin_name,
+                        _dname: str = display_name,
+                        _rec: Any = recorder,
+                        _ext: Any = extractor,
+                        **kwargs: Any,
+                    ):
+                        event, req = _ext(args, kwargs)
+                        before: dict[str, int] | None = None
+                        try:
+                            if req is not None:
+                                before = snapshot_request(req)
+                        except Exception:
+                            before = None
+                        try:
+                            async for item in _orig(*args, **kwargs):
+                                yield item
+                        finally:
+                            _rec(event, req, before, _pname, _dname)
 
-                    try:
-                        if before is not None and req is not None and event is not None:
-                            after = snapshot_request(req)
-                            d_sys = max(0, after["system"] - before["system"])
-                            d_extra = max(0, after["extra"] - before["extra"])
-                            d_tools = max(0, after["tools"] - before["tools"])
-                            d_hist = max(
-                                0,
-                                (after["history_chat"] + after["history_tool"])
-                                - (before["history_chat"] + before["history_tool"]),
-                            )
-                            d_total = d_sys + d_extra + d_tools + d_hist
-                            if d_total > 0:
-                                bucket = getattr(event, "_token_cost_by_plugin", None)
-                                if not isinstance(bucket, dict):
-                                    bucket = {}
-                                    event._token_cost_by_plugin = bucket
-                                item = bucket.setdefault(
-                                    _pname,
-                                    {
-                                        "name": _pname,
-                                        "display_name": _dname,
-                                        "total": 0,
-                                        "system": 0,
-                                        "extra": 0,
-                                        "tools": 0,
-                                        "history": 0,
-                                    },
-                                )
-                                item["total"] += d_total
-                                item["system"] += d_sys
-                                item["extra"] += d_extra
-                                item["tools"] += d_tools
-                                item["history"] += d_hist
-                    except Exception:
-                        pass
-                    return res
+                    wrapped: Any = _instrumented_gen
+                else:
 
-                _instrumented._token_cost_wrapped = True  # type: ignore[attr-defined]
-                _instrumented._token_cost_orig = orig  # type: ignore[attr-defined]
-                h.handler = _instrumented
+                    @functools.wraps(orig)
+                    async def _instrumented_coro(
+                        *args: Any,
+                        _orig: Any = orig,
+                        _pname: str = plugin_name,
+                        _dname: str = display_name,
+                        _rec: Any = recorder,
+                        _ext: Any = extractor,
+                        **kwargs: Any,
+                    ) -> Any:
+                        event, req = _ext(args, kwargs)
+                        before: dict[str, int] | None = None
+                        try:
+                            if req is not None:
+                                before = snapshot_request(req)
+                        except Exception:
+                            before = None
+                        res = _orig(*args, **kwargs)
+                        if inspect.isawaitable(res):
+                            res = await res
+                        _rec(event, req, before, _pname, _dname)
+                        return res
+
+                    wrapped = _instrumented_coro
+
+                wrapped._token_cost_wrapped = True  # type: ignore[attr-defined]
+                wrapped._token_cost_orig = orig  # type: ignore[attr-defined]
+                h.handler = wrapped
                 self._wrapped_handlers.append((h, orig))
             except Exception:
                 continue
@@ -241,6 +319,7 @@ class Main(Star):
             self._ensure_plugin_hooks_wrapped()
             if event is not None:
                 event._token_cost_by_plugin = {}
+                event._token_cost_plugin_kb_extra = 0
             if len(self._pending_snapshots) >= 1024:
                 self._pending_snapshots.pop(next(iter(self._pending_snapshots)))
             self._pending_snapshots[id(req)] = snapshot_request(req)
@@ -253,10 +332,11 @@ class Main(Star):
         try:
             initial = self._pending_snapshots.pop(id(req), None)
             final = snapshot_request(req)
+            plugin_kb_extra = int(getattr(event, "_token_cost_plugin_kb_extra", 0) or 0)
             est = (
-                compute_attribution_delta(initial, final)
+                compute_attribution_delta(initial, final, plugin_kb_extra=plugin_kb_extra)
                 if initial is not None
-                else compute_attribution_delta(final, final)
+                else compute_attribution_delta(final, final, plugin_kb_extra=plugin_kb_extra)
             )
             by_plugin_map = getattr(event, "_token_cost_by_plugin", None)
             if isinstance(by_plugin_map, dict) and by_plugin_map:
@@ -303,11 +383,16 @@ class Main(Star):
         try:
             usage = extract_response_usage(resp)
             if (
-                usage["input_other"] + usage["input_cached"] + usage["output_total"]
+                usage["input_other"]
+                + usage["input_cached"]
+                + usage["cache_creation"]
+                + usage["output_total"]
             ) <= 0:
                 return
             meta = getattr(event, "_token_cost_meta", None) or {}
             est = getattr(event, "_token_cost_attr", None)
+            # Consume attribution snapshot once so follow-up responses don't reuse stale data
+            event._token_cost_attr = None
 
             umo = str(
                 meta.get("umo")
@@ -365,16 +450,7 @@ class Main(Star):
             start_utc, end_utc, prev_start, prev_end, bucket_mode = compute_time_windows(
                 range_key, tz=tz
             )
-            rows = await self.store.fetch_rows(start_utc=start_utc, end_utc=end_utc)
-            earliest = await self.store.get_earliest_timestamp()
-            native = await fetch_unmatched_native_rows(
-                self.context,
-                rows,
-                start_utc=start_utc,
-                end_utc=end_utc,
-                earliest_turn_at=earliest,
-            )
-            all_rows = rows + native
+            all_rows = await self.store.fetch_rows(start_utc=start_utc, end_utc=end_utc)
 
             pricing_cfg = self.get_pricing_config()
             agg = aggregate_summary(all_rows, [], pricing_cfg, bucket_mode=bucket_mode, tz=tz)

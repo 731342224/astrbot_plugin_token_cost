@@ -17,14 +17,13 @@ def _install_astrbot_stubs() -> None:
         return
 
     astrbot_mod = types.ModuleType("astrbot")
-    astrbot_mod.logger = SimpleNamespace(
+    api_mod = types.ModuleType("astrbot.api")
+    api_mod.logger = SimpleNamespace(
         info=lambda *a, **k: None,
         warning=lambda *a, **k: None,
         debug=lambda *a, **k: None,
         error=lambda *a, **k: None,
     )
-
-    api_mod = types.ModuleType("astrbot.api")
     event_mod = types.ModuleType("astrbot.api.event")
     provider_mod = types.ModuleType("astrbot.api.provider")
     star_mod = types.ModuleType("astrbot.api.star")
@@ -171,36 +170,54 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
             async def _mem_hook(ev, r):
                 r.system_prompt += "\n[长期记忆] 用户偏好简洁回答。"
 
-            async def _kb_hook(ev, r):
+            async def _search_hook(ev, r):
                 r.extra_user_content_parts.append(
-                    SimpleNamespace(type="text", text="知识库检索到三条相关文档片段用于回答。")
+                    SimpleNamespace(type="text", text="[网页搜索] 检索到三条网页摘要。")
                 )
+                r.prompt += "\n[模板约束] 请分点作答。"
+
+            class _FakePluginInstance:
+                async def _async_gen_unbound(self_arg, ev, r):
+                    r.extra_user_content_parts.append(
+                        SimpleNamespace(type="text", text="[插件] 自定义知识库补充片段。")
+                    )
+                    yield "chunk"
+
+            fake_inst = _FakePluginInstance()
 
             h_mem = SimpleNamespace(
                 handler_module_path="packages.astrbot_plugin_memory.main",
                 handler=_mem_hook,
             )
-            h_kb = SimpleNamespace(
-                handler_module_path="packages.astrbot_plugin_kb.main",
-                handler=_kb_hook,
+            h_search = SimpleNamespace(
+                handler_module_path="packages.astrbot_plugin_websearch.main",
+                handler=_search_hook,
+            )
+            h_gen = SimpleNamespace(
+                handler_module_path="packages.astrbot_plugin_gen.main",
+                handler=_FakePluginInstance._async_gen_unbound,
             )
             stub_core_star.star_map.clear()
             stub_core_star.star_map["packages.astrbot_plugin_memory.main"] = SimpleNamespace(
                 name="astrbot_plugin_memory", display_name="长期记忆助手"
             )
-            stub_core_star.star_map["packages.astrbot_plugin_kb.main"] = SimpleNamespace(
-                name="astrbot_plugin_kb", display_name="知识库 RAG"
+            stub_core_star.star_map["packages.astrbot_plugin_websearch.main"] = SimpleNamespace(
+                name="astrbot_plugin_websearch", display_name="网页搜索助手"
             )
-            stub_core_handler.star_handlers_registry._items = [h_mem, h_kb]
+            stub_core_star.star_map["packages.astrbot_plugin_gen.main"] = SimpleNamespace(
+                name="astrbot_plugin_gen", display_name="异步生成插件"
+            )
+            stub_core_handler.star_handlers_registry._items = [h_mem, h_search, h_gen]
 
             ctx = _FakeContext()
             plugin = Main(ctx, {"currency": "CNY", "usd_to_cny": 7.2, "retain_days": 30})
             await plugin.initialize()
             try:
-                # Verify 6 routes registered with plugin prefix and static export/clear before <record_id>
-                self.assertEqual(len(ctx.routes), 6)
+                # Verify 7 routes registered with plugin prefix and static export/clear before <record_id>
+                self.assertEqual(len(ctx.routes), 7)
                 self.assertTrue(all(r[0].startswith("/astrbot_plugin_token_cost/") for r in ctx.routes))
                 paths = [r[0] for r in ctx.routes]
+                self.assertIn("/astrbot_plugin_token_cost/plugins", paths)
                 self.assertLess(
                     paths.index("/astrbot_plugin_token_cost/records/export"),
                     paths.index("/astrbot_plugin_token_cost/records/<record_id>"),
@@ -215,27 +232,32 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(inspect.isasyncgenfunction(plugin.on_llm_request_tail))
                 self.assertFalse(inspect.isasyncgenfunction(plugin.on_llm_response))
                 self.assertTrue(inspect.iscoroutinefunction(h_mem.handler))
-                self.assertTrue(inspect.iscoroutinefunction(h_kb.handler))
+                self.assertTrue(inspect.iscoroutinefunction(h_search.handler))
+                self.assertTrue(inspect.isasyncgenfunction(h_gen.handler))
 
-                # Simulate head -> wrapped plugin hooks -> tail -> response
+                # Simulate head -> wrapped plugin hooks -> tail -> response (including pre-hook KB & CSV formula test)
                 event = SimpleNamespace(
                     unified_msg_origin="aiocqhttp:GroupMessage:123456",
                     plain_result=lambda txt: txt,
                 )
                 req = SimpleNamespace(
-                    prompt="测试一下全链路面板",
+                    prompt="=HYPERLINK(\"http://evil\",\"测试全链路\")",
                     image_urls=[],
                     audio_urls=[],
                     system_prompt="你是测试助手",
                     contexts=[{"role": "user", "content": "你好"}],
                     func_tool=None,
-                    extra_user_content_parts=[],
+                    extra_user_content_parts=[
+                        SimpleNamespace(type="text", text="知识库参考资料：核心配置说明")
+                    ],
                     model="claude-sonnet-4.6",
                 )
 
                 await plugin.on_llm_request_head(event, req)
                 await h_mem.handler(event, req)
-                await h_kb.handler(event, req)
+                await h_search.handler(event, req)
+                gen_out = [x async for x in h_gen.handler(fake_inst, event, req)]
+                self.assertEqual(gen_out, ["chunk"])
                 await plugin.on_llm_request_tail(event, req)
 
                 resp = SimpleNamespace(
@@ -261,8 +283,12 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={"range": "today"}, method="GET")
                 summary_res = await plugin.web_api.api_summary()
                 self.assertTrue(summary_res["success"])
-                self.assertEqual(summary_res["data"]["plugin_version"], "1.5.0")
+                self.assertEqual(summary_res["data"]["plugin_version"], "2.1.0")
                 self.assertEqual(summary_res["data"]["kpis"]["calls"], 1)
+                self.assertGreater(
+                    summary_res["data"]["global_breakdown"]["dimensions"]["knowledge_base"]["tokens"],
+                    0,
+                )
                 self.assertGreater(
                     summary_res["data"]["global_breakdown"]["dimensions"]["plugin_injected"]["tokens"],
                     0,
@@ -270,8 +296,20 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 summary_plugs = summary_res["data"]["global_breakdown"]["plugin_injected_by_plugin"]
                 self.assertEqual(
                     {p["display_name"] for p in summary_plugs},
-                    {"长期记忆助手", "知识库 RAG"},
+                    {"长期记忆助手", "网页搜索助手", "异步生成插件"},
                 )
+
+                # Test Web API /plugins endpoint (including trend series)
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "plugin": "astrbot_plugin_websearch"}, method="GET"
+                )
+                plugins_res = await plugin.web_api.api_plugins()
+                self.assertTrue(plugins_res["success"])
+                self.assertEqual(plugins_res["data"]["selected_plugin"], "astrbot_plugin_websearch")
+                self.assertEqual(plugins_res["data"]["records"]["total"], 1)
+                self.assertGreater(plugins_res["data"]["records"]["items"][0]["channels"]["prompt"], 0)
+                self.assertGreater(len(plugins_res["data"]["trend"]), 0)
+                self.assertGreater(plugins_res["data"]["trend"][0]["total_plugin_tokens"], 0)
 
                 # Test Quart fallback (.args) also works
                 stub_web.request = SimpleNamespace(args={"range": "today"}, method="GET")
@@ -297,19 +335,30 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(
                     detail_res["data"]["plugin_injected_sub"]["injected_extra"]["tokens"], 0
                 )
+                self.assertGreater(
+                    detail_res["data"]["plugin_injected_sub"]["injected_prompt"]["tokens"], 0
+                )
                 by_plug = detail_res["data"]["plugin_injected_by_plugin"]
                 self.assertEqual(
                     {p["display_name"] for p in by_plug},
-                    {"长期记忆助手", "知识库 RAG"},
+                    {"长期记忆助手", "网页搜索助手", "异步生成插件"},
                 )
 
-                # Test Web API pricing POST (with periods + retain_days) + GET (configured_models)
+                # Test Web API pricing POST (unified settings) + GET (configured_models)
                 async def _json_method(default=None):
                     return {
                         "currency": "USD",
                         "usd_to_cny": 7.1,
                         "retain_days": 90,
+                        "record_prompt_preview": False,
+                        "allocation_mode": "proportional",
                         "custom_pricing": {
+                            "claude-sonnet-4.6": {
+                                "input": 3.0,
+                                "input_cached": 0.3,
+                                "output": 15.0,
+                                "currency": "USD",
+                            },
                             "deepseek-flash": {
                                 "input": 1.0,
                                 "input_cached": 0.1,
@@ -335,10 +384,14 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(post_res["success"])
                 self.assertEqual(post_res["data"]["currency"], "USD")
                 self.assertEqual(post_res["data"]["retain_days"], 90)
+                self.assertFalse(post_res["data"]["record_prompt_preview"])
+                self.assertEqual(post_res["data"]["allocation_mode"], "proportional")
 
                 stub_web.request = SimpleNamespace(query={}, method="GET")
                 get_res = await plugin.web_api.api_pricing()
                 self.assertTrue(get_res["success"])
+                self.assertFalse(get_res["data"]["record_prompt_preview"])
+                self.assertEqual(get_res["data"]["allocation_mode"], "proportional")
                 self.assertNotIn("builtin_pricing", get_res["data"])
                 self.assertIn("deepseek-flash", get_res["data"]["custom_pricing"])
                 self.assertEqual(
@@ -369,6 +422,15 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 csv_text = export_res["data"]["csv"]
                 self.assertTrue(csv_text.startswith("\ufeffID,时间,会话,模型"))
                 self.assertIn("claude-sonnet-4.6", csv_text)
+                self.assertIn("'=HYPERLINK", csv_text)
+
+                # Verify /plugins trend cost is > 0 after pricing is configured
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "plugin": "astrbot_plugin_websearch"}, method="GET"
+                )
+                plugins_priced = await plugin.web_api.api_plugins()
+                self.assertTrue(plugins_priced["success"])
+                self.assertGreater(plugins_priced["data"]["trend"][0]["total_plugin_cost_usd"], 0)
 
                 # Clear records requires confirm=True
                 async def _clear_no_confirm(default=None):
@@ -391,7 +453,8 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 await plugin.terminate()
                 # Verify wrapped handlers were cleanly restored to originals
                 self.assertIs(h_mem.handler, _mem_hook)
-                self.assertIs(h_kb.handler, _kb_hook)
+                self.assertIs(h_search.handler, _search_hook)
+                self.assertIs(h_gen.handler, _FakePluginInstance._async_gen_unbound)
                 stub_core_handler.star_handlers_registry._items = []
                 stub_core_star.star_map.clear()
 

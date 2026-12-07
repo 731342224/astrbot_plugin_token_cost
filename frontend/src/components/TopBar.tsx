@@ -19,8 +19,9 @@ interface TopBarProps {
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "overview", label: "花费总览" },
+  { key: "plugins", label: "插件花费" },
   { key: "records", label: "对话明细" },
-  { key: "pricing", label: "模型单价" },
+  { key: "pricing", label: "单价与设置" },
 ];
 
 const RANGES: Array<{ key: TimeRangeKey; label: string }> = [
@@ -43,35 +44,70 @@ export function TopBar({
   loading,
   onRefresh,
   isDevMock,
-  version = "1.5.0",
+  version = "2.1.0",
 }: TopBarProps) {
   return (
-    <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]/85 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1380px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-        {/* Brand + Tabs */}
-        <div className="flex flex-wrap items-center gap-4 sm:gap-6">
-          <div className="flex items-center gap-2.5">
+    <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+      <div className="mx-auto flex max-w-[1380px] flex-col gap-2.5 px-4 py-2.5 sm:px-6 lg:flex-row lg:items-center lg:justify-between">
+        {/* Row 1 (Mobile): Brand + Quick Icon Actions */}
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
             <img
               src={logoThumb}
               alt="Logo"
-              className="h-8 w-8 rounded-full border border-[var(--border-hairline)] object-cover"
+              className="h-8 w-8 shrink-0 rounded-full border border-[var(--border-hairline)] object-cover"
             />
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="truncate text-sm font-semibold tracking-tight text-[var(--text-primary)]">
                 Token 花费面板
               </span>
-              <span className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-muted)]">
+              <span className="shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-muted)]">
                 v{version}
               </span>
               {isDevMock && (
-                <span className="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                <span className="shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
                   DEV 预览
                 </span>
               )}
             </div>
           </div>
 
-          <nav className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1 border border-[var(--border-hairline)]">
+          {/* Mobile quick buttons */}
+          <div className="flex items-center gap-1.5 lg:hidden">
+            <button
+              type="button"
+              onClick={onCurrencyToggle}
+              title="切换显示货币"
+              className="flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-xs font-medium tabular-nums text-[var(--text-secondary)]"
+            >
+              <span className="font-mono font-semibold text-[var(--text-primary)]">
+                {currency === "CNY" ? "￥" : "$"}
+              </span>
+              <span>{currency}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onThemeToggle}
+              title="切换浅色/深色主题"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+            >
+              {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading}
+              title="刷新数据"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+        </div>
+
+        {/* Navigation + Time Range + Desktop Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-2 lg:flex-1 lg:justify-between lg:pl-4">
+          <nav className="no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
             {TABS.map((t) => {
               const active = activeTab === t.key;
               return (
@@ -79,10 +115,10 @@ export function TopBar({
                   key={t.key}
                   type="button"
                   onClick={() => onTabChange(t.key)}
-                  className={`rounded-md px-3 py-1 text-xs font-medium transition-all ${
+                  className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
                     active
-                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm border border-[var(--border-hairline)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent"
+                      ? "border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                      : "border border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {t.label}
@@ -90,62 +126,63 @@ export function TopBar({
               );
             })}
           </nav>
-        </div>
 
-        {/* Right Controls */}
-        <div className="flex flex-wrap items-center gap-2">
-          {activeTab !== "pricing" && (
-            <div className="flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5">
-              {RANGES.map((r) => {
-                const active = range === r.key;
-                return (
-                  <button
-                    key={r.key}
-                    type="button"
-                    onClick={() => onRangeChange(r.key)}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                      active
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {r.label}
-                  </button>
-                );
-              })}
+          <div className="flex items-center gap-2">
+            {activeTab !== "pricing" && (
+              <div className="no-scrollbar flex items-center overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5">
+                {RANGES.map((r) => {
+                  const active = range === r.key;
+                  return (
+                    <button
+                      key={r.key}
+                      type="button"
+                      onClick={() => onRangeChange(r.key)}
+                      className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                        active
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {r.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="hidden lg:flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onCurrencyToggle}
+                title="切换显示货币"
+                className="flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+              >
+                <span className="font-mono font-semibold text-[var(--text-primary)]">
+                  {currency === "CNY" ? "￥" : "$"}
+                </span>
+                <span>{currency}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onThemeToggle}
+                title="切换浅色/深色主题"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+              >
+                {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={onRefresh}
+                disabled={loading}
+                title="刷新数据"
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              </button>
             </div>
-          )}
-
-          <button
-            type="button"
-            onClick={onCurrencyToggle}
-            title="切换显示货币"
-            className="flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
-          >
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
-              {currency === "CNY" ? "￥" : "$"}
-            </span>
-            <span>{currency}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onThemeToggle}
-            title="切换浅色/深色主题"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
-          >
-            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            title="刷新数据"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          </button>
+          </div>
         </div>
       </div>
     </header>

@@ -339,7 +339,7 @@ def compute_cost_usd(
 
 
 def default_pricing_config(schema_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Build baseline pricing & retention config from AstrBot schema config."""
+    """Build baseline settings & pricing config (Single Source of Truth)."""
     cfg = schema_cfg if isinstance(schema_cfg, dict) else {}
     cur = str(cfg.get("currency") or "CNY").upper()
     if cur not in ("CNY", "USD"):
@@ -354,10 +354,19 @@ def default_pricing_config(schema_cfg: dict[str, Any] | None = None) -> dict[str
         retain_days = max(0, int(cfg.get("retain_days", 60)))
     except (TypeError, ValueError):
         retain_days = 60
+    raw_preview = cfg.get("record_prompt_preview", True)
+    record_prompt_preview = (
+        raw_preview if isinstance(raw_preview, bool) else str(raw_preview).lower() not in ("false", "0", "no")
+    )
+    alloc_mode = str(cfg.get("allocation_mode") or "prefix_cache").strip().lower()
+    if alloc_mode not in ("prefix_cache", "proportional"):
+        alloc_mode = "prefix_cache"
     return {
         "currency": cur,
         "usd_to_cny": round(rate, 4),
         "retain_days": retain_days,
+        "record_prompt_preview": record_prompt_preview,
+        "allocation_mode": alloc_mode,
         "custom_pricing": {},
     }
 
@@ -366,7 +375,7 @@ def load_pricing_config(
     data_dir: Path | str,
     schema_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Load persisted pricing.json merged with schema defaults."""
+    """Load persisted pricing.json merged with legacy/default values."""
     base = default_pricing_config(schema_cfg)
     path = Path(data_dir) / "pricing.json"
     if not path.exists():
@@ -389,6 +398,11 @@ def load_pricing_config(
                 base["retain_days"] = max(0, int(raw["retain_days"]))
             except (TypeError, ValueError):
                 pass
+        if "record_prompt_preview" in raw and isinstance(raw["record_prompt_preview"], bool):
+            base["record_prompt_preview"] = raw["record_prompt_preview"]
+        raw_alloc = str(raw.get("allocation_mode") or "").strip().lower()
+        if raw_alloc in ("prefix_cache", "proportional"):
+            base["allocation_mode"] = raw_alloc
         custom_raw = raw.get("custom_pricing")
         if isinstance(custom_raw, dict):
             clean_map: dict[str, dict[str, Any]] = {}

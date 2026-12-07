@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .attribution import (
     ALL_DIMENSIONS,
     INPUT_DIMENSIONS,
+    PLUGIN_CHANNELS,
     PLUGIN_SUB_DIMENSIONS,
     allocate_turn_breakdown,
 )
@@ -340,173 +341,13 @@ class TurnStore:
                 conn = self._ensure_conn_sync()
                 cur = conn.execute("DELETE FROM turn_records")
                 conn.commit()
+                try:
+                    conn.execute("VACUUM")
+                except Exception:
+                    pass
                 return int(cur.rowcount or 0)
 
             return await asyncio.to_thread(_clear)
-
-
-def _row_from_provider_stat(st: Any, *, source_type: str = "plugin_bg") -> dict[str, Any] | None:
-    """Convert an AstrBot ProviderStat ORM object into a unified turn dict."""
-    dt = parse_iso_utc(getattr(st, "created_at", None))
-    if dt is None:
-        return None
-    in_other = max(0, int(getattr(st, "token_input_other", 0) or 0))
-    in_cached = max(0, int(getattr(st, "token_input_cached", 0) or 0))
-    out_tok = max(0, int(getattr(st, "token_output", 0) or 0))
-    if in_other + in_cached + out_tok <= 0:
-        return None
-    umo = str(getattr(st, "umo", "") or "")
-    agent_type = str(getattr(st, "agent_type", "") or "").strip()
-    is_legacy = source_type == "legacy"
-    return {
-        "id": -int(getattr(st, "id", 0) or 0),
-        "created_at": dt.isoformat(),
-        "umo": umo,
-        "session_label": format_session_label(umo),
-        "provider_id": str(getattr(st, "provider_id", "") or ""),
-        "model": str(getattr(st, "provider_model", "") or ""),
-        "prompt_preview": "",
-        "input_other": in_other,
-        "input_cached": in_cached,
-        "cache_creation": 0,
-        "output_total": out_tok,
-        "output_reasoning": 0,
-        "est": {},
-        "has_attribution": False,
-        "is_native_legacy": is_legacy,
-        "source_type": source_type,
-        "agent_type": agent_type,
-    }
-
-
-def dedupe_native_rows(
-    native_rows: list[dict[str, Any]],
-    turn_rows: list[dict[str, Any]],
-    earliest_turn_at: datetime | None = None,
-) -> list[dict[str, Any]]:
-    """Filter out ProviderStat rows already captured in turn_records (1:1 match).
-
-    Remaining rows represent either pre-plugin historical calls (``legacy``)
-    or background / other-plugin calls bypassing chat hooks (``plugin_bg``).
-    """
-    parsed_turns: list[tuple[datetime, str, int, int]] = []
-    for tr in turn_rows:
-        dt_tr = parse_iso_utc(tr.get("created_at"))
-        if dt_tr is None:
-            continue
-        m_norm = normalize_model_name(str(tr.get("model") or ""))
-        in_sum = (
-            max(0, int(tr.get("input_other", 0) or 0))
-            + max(0, int(tr.get("input_cached", 0) or 0))
-            + max(0, int(tr.get("cache_creation", 0) or 0))
-        )
-        out_tok = max(0, int(tr.get("output_total", 0) or 0))
-        parsed_turns.append((dt_tr, m_norm, in_sum, out_tok))
-
-    consumed: set[int] = set()
-    unmatched: list[dict[str, Any]] = []
-
-    for nr in native_rows:
-        dt_nr = parse_iso_utc(nr.get("created_at"))
-        if dt_nr is None:
-            continue
-        nr_m = normalize_model_name(str(nr.get("model") or ""))
-        nr_in = max(0, int(nr.get("input_other", 0) or 0)) + max(
-            0, int(nr.get("input_cached", 0) or 0)
-        )
-        nr_out = max(0, int(nr.get("output_total", 0) or 0))
-
-        matched_idx: int | None = None
-        for idx, (dt_tr, tr_m, tr_in, tr_out) in enumerate(parsed_turns):
-            if idx in consumed:
-                continue
-            if abs((dt_nr - dt_tr).total_seconds()) > 15.0:
-                continue
-            if nr_out != tr_out or nr_in != tr_in:
-                continue
-            if nr_m and tr_m and nr_m != tr_m and nr_m != "unknown" and tr_m != "unknown":
-                continue
-            matched_idx = idx
-            break
-
-        if matched_idx is not None:
-            consumed.add(matched_idx)
-            continue
-
-        src_type = (
-            "legacy"
-            if (earliest_turn_at is not None and dt_nr < earliest_turn_at)
-            else "plugin_bg"
-        )
-        item = dict(nr)
-        item["source_type"] = src_type
-        item["is_native_legacy"] = src_type == "legacy"
-        unmatched.append(item)
-
-    return unmatched
-
-
-async def fetch_unmatched_native_rows(
-    context: Any,
-    turn_rows: list[dict[str, Any]],
-    *,
-    start_utc: datetime | None,
-    end_utc: datetime | None,
-    earliest_turn_at: datetime | None,
-) -> list[dict[str, Any]]:
-    """Fetch AstrBot ProviderStat rows and keep only calls not captured in turn_records."""
-    if context is None or not hasattr(context, "get_db"):
-        return []
-
-    try:
-        from astrbot.core.db.po import ProviderStat
-        from sqlmodel import select
-    except Exception:
-        return []
-
-    try:
-        db = context.get_db()
-        stmt = select(ProviderStat)
-        if start_utc is not None:
-            stmt = stmt.where(ProviderStat.created_at >= start_utc)
-        if end_utc is not None:
-            stmt = stmt.where(ProviderStat.created_at <= end_utc)
-        stmt = stmt.order_by(ProviderStat.created_at.desc())
-
-        async with db.get_db() as session:
-            res = await session.execute(stmt)
-            stats = list(res.scalars().all())
-    except Exception:
-        return []
-
-    raw_native: list[dict[str, Any]] = []
-    for st in stats:
-        converted = _row_from_provider_stat(st)
-        if converted is not None:
-            raw_native.append(converted)
-
-    return dedupe_native_rows(raw_native, turn_rows, earliest_turn_at=earliest_turn_at)
-
-
-async def fetch_native_row_by_id(context: Any, negative_id: int) -> dict[str, Any] | None:
-    """Lookup a single ProviderStat row by negated ID (e.g. -42 -> id=42)."""
-    if context is None or not hasattr(context, "get_db") or negative_id >= 0:
-        return None
-    target_id = abs(int(negative_id))
-    try:
-        from astrbot.core.db.po import ProviderStat
-        from sqlmodel import select
-
-        db = context.get_db()
-        stmt = select(ProviderStat).where(ProviderStat.id == target_id)
-        async with db.get_db() as session:
-            res = await session.execute(stmt)
-            st = res.scalars().first()
-            if st is None:
-                return None
-            return _row_from_provider_stat(st, source_type="plugin_bg")
-    except Exception:
-        return None
 
 
 def enrich_turn_row(
@@ -515,9 +356,10 @@ def enrich_turn_row(
     *,
     tz: tzinfo | None = None,
 ) -> dict[str, Any]:
-    """Attach pricing resolution (with time-of-day periods) and full 9-dim breakdown."""
+    """Attach pricing resolution (with time-of-day periods) and full 10-dim breakdown."""
     custom_pricing = pricing_cfg.get("custom_pricing") or {}
     rate = float(pricing_cfg.get("usd_to_cny") or 7.2)
+    alloc_mode = str(pricing_cfg.get("allocation_mode") or "prefix_cache")
     model = str(row.get("model") or "")
     base_price, matched_key, source = match_pricing(model, custom_pricing)
     dt_utc = parse_iso_utc(row.get("created_at"))
@@ -532,6 +374,7 @@ def enrich_turn_row(
         price,
         rate,
         cache_creation=row.get("cache_creation", 0),
+        allocation_mode=alloc_mode,
     )
 
     umo = str(row.get("umo") or "")
@@ -539,9 +382,6 @@ def enrich_turn_row(
     in_total = int(alloc["input_total"] or 0)
     in_cached = int(row.get("input_cached", 0) or 0)
     hit_rate = round((in_cached / in_total * 100.0) if in_total > 0 else 0.0, 2)
-    source_type = str(row.get("source_type") or "")
-    if not source_type:
-        source_type = "legacy" if row.get("is_native_legacy") else "chat"
     return {
         "id": row["id"],
         "created_at": row["created_at"],
@@ -566,9 +406,10 @@ def enrich_turn_row(
         "price_used": price,
         "matched_period": matched_period,
         "has_attribution": alloc["has_attribution"],
-        "is_native_legacy": bool(row.get("is_native_legacy")),
-        "source_type": source_type,
-        "agent_type": str(row.get("agent_type") or ""),
+        "allocation_mode": alloc["allocation_mode"],
+        "is_native_legacy": False,
+        "source_type": "chat",
+        "agent_type": "",
         "breakdown": alloc["breakdown"],
         "plugin_injected_sub": alloc["plugin_injected_sub"],
         "plugin_injected_by_plugin": alloc["plugin_injected_by_plugin"],
@@ -680,6 +521,7 @@ def aggregate_summary(
                     "cost_usd": 0.0,
                     "input_other": 0,
                     "input_cached": 0,
+                    "cache_creation": 0,
                     "output_total": 0,
                     "calls": 0,
                 },
@@ -687,6 +529,7 @@ def aggregate_summary(
             tb["cost_usd"] += c_usd
             tb["input_other"] += enriched["input_other"]
             tb["input_cached"] += enriched["input_cached"]
+            tb["cache_creation"] += enriched["cache_creation"]
             tb["output_total"] += enriched["output_total"]
             tb["calls"] += 1
 
@@ -761,13 +604,13 @@ def aggregate_summary(
                         "display_name": str(pitem.get("display_name") or pname),
                         "tokens": 0,
                         "cost_usd": 0.0,
-                        "channels": {"system": 0, "extra": 0, "tools": 0, "history": 0},
+                        "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
                     },
                 )
                 acc["tokens"] += int(pitem.get("tokens", 0) or 0)
                 acc["cost_usd"] += float(pitem.get("cost_usd") or 0.0)
                 ch_map = pitem.get("channels") or {}
-                for ch in ("system", "extra", "tools", "history"):
+                for ch in PLUGIN_CHANNELS:
                     acc["channels"][ch] += int(ch_map.get(ch, 0) or 0)
 
     trend = sorted(trend_map.values(), key=lambda x: x["bucket"])
@@ -844,4 +687,200 @@ def aggregate_summary(
         },
         "models": models,
         "sessions": sessions,
+    }
+
+
+def aggregate_plugins(
+    rows: list[dict[str, Any]],
+    pricing_cfg: dict[str, Any],
+    *,
+    bucket_mode: str = "day",
+    tz: tzinfo | None = None,
+    plugin_name: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    """Aggregate per-plugin injection costs across all dialogue turns and return trend + per-turn breakdown."""
+    local_tz = tz or _default_tz()
+    total_dialogue_cost = 0.0
+    total_dialogue_tokens = 0
+    plugin_total_cost = 0.0
+    plugin_total_tokens = 0
+
+    plugin_map: dict[str, dict[str, Any]] = {}
+    turns_by_plugin: dict[str, list[dict[str, Any]]] = {}
+    trend_map: dict[str, dict[str, Any]] = {}
+
+    for r in rows:
+        en = enrich_turn_row(r, pricing_cfg, tz=local_tz)
+        t_cost = float(en.get("cost_usd") or 0.0)
+        t_tok = int(en.get("total_tokens") or 0)
+        total_dialogue_cost += t_cost
+        total_dialogue_tokens += t_tok
+
+        dt = parse_iso_utc(en.get("created_at"))
+        tb: dict[str, Any] | None = None
+        if dt is not None:
+            dt_local = dt.astimezone(local_tz)
+            if bucket_mode == "hour":
+                b_key = dt_local.strftime("%Y-%m-%d %H:00")
+                b_label = dt_local.strftime("%H:00")
+            else:
+                b_key = dt_local.strftime("%Y-%m-%d")
+                b_label = dt_local.strftime("%m-%d")
+            tb = trend_map.setdefault(
+                b_key,
+                {
+                    "bucket": b_key,
+                    "label": b_label,
+                    "total_dialogue_cost_usd": 0.0,
+                    "total_plugin_cost_usd": 0.0,
+                    "total_plugin_tokens": 0,
+                    "by_plugin": {},
+                    "calls": 0,
+                },
+            )
+            tb["total_dialogue_cost_usd"] += t_cost
+            tb["calls"] += 1
+
+        for pitem in en.get("plugin_injected_by_plugin") or []:
+            pname = str(pitem.get("name") or "").strip()
+            if not pname:
+                continue
+            ptok = int(pitem.get("tokens") or 0)
+            pcost = float(pitem.get("cost_usd") or 0.0) if pitem.get("cost_usd") is not None else 0.0
+            has_cost = pitem.get("cost_usd") is not None
+            ch_map = pitem.get("channels") or {}
+            clean_ch = {ch: int(ch_map.get(ch, 0) or 0) for ch in PLUGIN_CHANNELS}
+
+            plugin_total_tokens += ptok
+            plugin_total_cost += pcost
+
+            if tb is not None:
+                tb["total_plugin_cost_usd"] += pcost
+                tb["total_plugin_tokens"] += ptok
+                prev_pc, prev_pt = tb["by_plugin"].get(pname, (0.0, 0))
+                tb["by_plugin"][pname] = (prev_pc + pcost, prev_pt + ptok)
+
+            acc = plugin_map.setdefault(
+                pname,
+                {
+                    "name": pname,
+                    "display_name": str(pitem.get("display_name") or pname),
+                    "calls": 0,
+                    "tokens": 0,
+                    "cost_usd": 0.0,
+                    "has_cost": False,
+                    "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
+                },
+            )
+            acc["calls"] += 1
+            acc["tokens"] += ptok
+            acc["cost_usd"] += pcost
+            acc["has_cost"] = acc["has_cost"] or has_cost
+            for ch in PLUGIN_CHANNELS:
+                acc["channels"][ch] += clean_ch[ch]
+
+            turns_by_plugin.setdefault(pname, []).append(
+                {
+                    "id": en["id"],
+                    "created_at": en["created_at"],
+                    "umo": en["umo"],
+                    "session_label": en["session_label"],
+                    "model": en["model"],
+                    "prompt_preview": en["prompt_preview"],
+                    "turn_total_tokens": t_tok,
+                    "turn_cost_usd": en["cost_usd"],
+                    "plugin_tokens": ptok,
+                    "plugin_cost_usd": round(pcost, 6) if has_cost else None,
+                    "plugin_pct_of_turn": round(float(pitem.get("pct") or 0.0), 2),
+                    "channels": clean_ch,
+                    "matched_period": en.get("matched_period"),
+                }
+            )
+
+    plugins_out: list[dict[str, Any]] = []
+    for acc in sorted(
+        plugin_map.values(),
+        key=lambda x: (x["cost_usd"], x["tokens"]),
+        reverse=True,
+    ):
+        calls = acc["calls"]
+        tok = acc["tokens"]
+        c_usd = acc["cost_usd"]
+        pct_of_total = (
+            (c_usd / total_dialogue_cost * 100.0)
+            if total_dialogue_cost > 0
+            else ((tok / total_dialogue_tokens * 100.0) if total_dialogue_tokens > 0 else 0.0)
+        )
+        share_of_plugins = (
+            (c_usd / plugin_total_cost * 100.0)
+            if plugin_total_cost > 0
+            else ((tok / plugin_total_tokens * 100.0) if plugin_total_tokens > 0 else 0.0)
+        )
+        plugins_out.append(
+            {
+                "name": acc["name"],
+                "display_name": acc["display_name"],
+                "calls": calls,
+                "tokens": tok,
+                "avg_tokens": round(tok / calls) if calls > 0 else 0,
+                "cost_usd": round(c_usd, 6) if acc["has_cost"] else None,
+                "avg_cost_usd": round(c_usd / calls, 6) if (acc["has_cost"] and calls > 0) else None,
+                "pct": round(pct_of_total, 2),
+                "share_of_plugins_pct": round(share_of_plugins, 2),
+                "channels": acc["channels"],
+            }
+        )
+
+    selected = (plugin_name or "").strip()
+    if selected not in plugin_map:
+        selected = plugins_out[0]["name"] if plugins_out else ""
+
+    trend_out: list[dict[str, Any]] = []
+    for tb in sorted(trend_map.values(), key=lambda x: x["bucket"]):
+        sel_c, sel_t = tb["by_plugin"].get(selected, (0.0, 0)) if selected else (0.0, 0)
+        trend_out.append(
+            {
+                "bucket": tb["bucket"],
+                "label": tb["label"],
+                "total_dialogue_cost_usd": round(tb["total_dialogue_cost_usd"], 6),
+                "total_plugin_cost_usd": round(tb["total_plugin_cost_usd"], 6),
+                "total_plugin_tokens": tb["total_plugin_tokens"],
+                "selected_plugin_cost_usd": round(sel_c, 6),
+                "selected_plugin_tokens": sel_t,
+                "calls": tb["calls"],
+            }
+        )
+
+    selected_turns = turns_by_plugin.get(selected, []) if selected else []
+    total_turns = len(selected_turns)
+    offset = max(0, (page - 1) * page_size)
+    page_slice = selected_turns[offset : offset + page_size]
+
+    plugin_share_pct = (
+        (plugin_total_cost / total_dialogue_cost * 100.0)
+        if total_dialogue_cost > 0
+        else ((plugin_total_tokens / total_dialogue_tokens * 100.0) if total_dialogue_tokens > 0 else 0.0)
+    )
+
+    return {
+        "summary": {
+            "total_dialogue_cost_usd": round(total_dialogue_cost, 6),
+            "total_dialogue_tokens": total_dialogue_tokens,
+            "total_calls": len(rows),
+            "plugin_total_cost_usd": round(plugin_total_cost, 6),
+            "plugin_total_tokens": plugin_total_tokens,
+            "plugin_share_pct": round(plugin_share_pct, 2),
+            "active_plugins_count": len(plugins_out),
+        },
+        "trend": trend_out,
+        "plugins": plugins_out,
+        "selected_plugin": selected,
+        "records": {
+            "items": page_slice,
+            "total": total_turns,
+            "page": page,
+            "page_size": page_size,
+        },
     }

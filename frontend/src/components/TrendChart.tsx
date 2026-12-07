@@ -153,6 +153,12 @@ export function TrendChart({ trend, currency, usdToCny }: TrendChartProps) {
                             <span className="text-emerald-500">缓存命中</span>
                             <span>{formatTokens(item.input_cached)}</span>
                           </div>
+                          {(item.cache_creation ?? 0) > 0 && (
+                            <div className="flex justify-between gap-4">
+                              <span className="text-cyan-500">缓存写入</span>
+                              <span>{formatTokens(item.cache_creation)}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between gap-4">
                             <span className="text-orange-500">模型输出</span>
                             <span>{formatTokens(item.output_total)}</span>

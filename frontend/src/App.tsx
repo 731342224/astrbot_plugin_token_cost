@@ -9,7 +9,9 @@ import {
   type PluginBridge,
 } from "./lib/bridge";
 import type {
+  AllocationMode,
   CurrencyCode,
+  PluginsResponse,
   PriceRule,
   PricingResponse,
   RecordsResponse,
@@ -19,6 +21,7 @@ import type {
   TurnRecordDetail,
 } from "./lib/types";
 import { OverviewView } from "./views/OverviewView";
+import { PluginsView } from "./views/PluginsView";
 import { PricingView } from "./views/PricingView";
 import { RecordsView } from "./views/RecordsView";
 
@@ -38,8 +41,13 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<SummaryResponse | null>(null);
+  const [pluginsData, setPluginsData] = useState<PluginsResponse | null>(null);
   const [records, setRecords] = useState<RecordsResponse | null>(null);
   const [pricing, setPricing] = useState<PricingResponse | null>(null);
+
+  // Plugins tab filters
+  const [selectedPlugin, setSelectedPlugin] = useState("");
+  const [pluginPage, setPluginPage] = useState(1);
 
   // Records filters
   const [modelFilter, setModelFilter] = useState("");
@@ -99,6 +107,20 @@ export function App() {
     [],
   );
 
+  const loadPlugins = useCallback(
+    async (b: PluginBridge, r: TimeRangeKey, plug: string, p: number) => {
+      const res = await apiGet<PluginsResponse>(b, "plugins", {
+        range: r,
+        plugin: plug,
+        page: p,
+        page_size: 20,
+      });
+      setPluginsData(res);
+      return res;
+    },
+    [],
+  );
+
   const loadRecords = useCallback(
     async (
       b: PluginBridge,
@@ -144,6 +166,8 @@ export function App() {
     try {
       if (activeTab === "overview") {
         await loadSummary(bridge, range);
+      } else if (activeTab === "plugins") {
+        await loadPlugins(bridge, range, selectedPlugin, pluginPage);
       } else if (activeTab === "records") {
         await loadRecords(bridge, range, modelFilter, umoFilter, searchQuery, page);
       } else {
@@ -158,11 +182,14 @@ export function App() {
     bridge,
     activeTab,
     range,
+    selectedPlugin,
+    pluginPage,
     modelFilter,
     umoFilter,
     searchQuery,
     page,
     loadSummary,
+    loadPlugins,
     loadRecords,
     loadPricing,
   ]);
@@ -191,6 +218,9 @@ export function App() {
   const handleSavePricing = async (payload: {
     currency: CurrencyCode;
     usd_to_cny: number;
+    retain_days: number;
+    record_prompt_preview: boolean;
+    allocation_mode: AllocationMode;
     custom_pricing: Record<string, PriceRule>;
   }) => {
     if (!bridge) return;
@@ -198,12 +228,6 @@ export function App() {
     setCurrency(payload.currency);
     setUsdToCny(payload.usd_to_cny);
     await loadPricing(bridge);
-  };
-
-  const handleUpdateRetainDays = async (days: number) => {
-    if (!bridge) return;
-    await apiPost(bridge, "pricing", { retain_days: days });
-    await loadRecords(bridge, range, modelFilter, umoFilter, searchQuery, page);
   };
 
   const handleExportCsv = async () => {
@@ -264,6 +288,7 @@ export function App() {
         onRangeChange={(r) => {
           setRange(r);
           setPage(1);
+          setPluginPage(1);
         }}
         currency={currency}
         onCurrencyToggle={() => setCurrency((c) => (c === "CNY" ? "USD" : "CNY"))}
@@ -272,7 +297,7 @@ export function App() {
         loading={loading}
         onRefresh={refreshActive}
         isDevMock={isDevMock}
-        version={summary?.plugin_version || "1.5.0"}
+        version={summary?.plugin_version || "2.1.0"}
       />
 
       <main className="mx-auto max-w-[1380px] px-4 py-5 sm:px-6">
@@ -299,6 +324,28 @@ export function App() {
               setPage(1);
               setActiveTab("records");
             }}
+            onDrillPlugin={(pname) => {
+              setSelectedPlugin(pname);
+              setPluginPage(1);
+              setActiveTab("plugins");
+            }}
+          />
+        )}
+
+        {activeTab === "plugins" && (
+          <PluginsView
+            data={pluginsData}
+            loading={loading}
+            currency={currency}
+            usdToCny={usdToCny}
+            selectedPlugin={selectedPlugin}
+            page={pluginPage}
+            onSelectPlugin={(pname) => {
+              setSelectedPlugin(pname);
+              setPluginPage(1);
+            }}
+            onPageChange={setPluginPage}
+            onSelectRecord={handleSelectRecord}
           />
         )}
 
@@ -332,7 +379,7 @@ export function App() {
             }}
             onPageChange={setPage}
             onSelectRecord={handleSelectRecord}
-            onRetainDaysChange={handleUpdateRetainDays}
+            onGoToSettings={() => setActiveTab("pricing")}
             onExportCsv={handleExportCsv}
             onClearRecords={handleClearRecords}
           />

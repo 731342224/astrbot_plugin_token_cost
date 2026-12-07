@@ -156,11 +156,7 @@ export function DetailDrawer({
 
                 {!detail.has_attribution ? (
                 <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-3.5 text-xs text-amber-700 dark:text-amber-300">
-                  {detail.source_type === "plugin_bg"
-                    ? `该记录来自其他插件或后台任务（不经过对话钩子${detail.agent_type ? ` · 来源: ${detail.agent_type}` : ""}），已通过 AstrBot 原生 ProviderStat 自动合并计入总花费与 Token 统计。`
-                    : detail.is_native_legacy
-                      ? "该条记录来自安装本插件前的 AstrBot 原生统计，仅包含总 Token 与花费，不包含输入来源拆解。"
-                      : "本轮未采集到上下文快照，仅保留真实总 Token 与费用。"}
+                  本轮未采集到上下文快照，仅保留真实总 Token 与费用。
                 </div>
               ) : (
                 <>
@@ -168,10 +164,12 @@ export function DetailDrawer({
                   <div>
                     <div className="mb-2 flex items-center justify-between text-xs">
                       <span className="font-medium text-[var(--text-primary)]">
-                        全链路 Token 占比分布
+                        全链路 Token 与花费分布
                       </span>
                       <span className="text-[11px] text-[var(--text-muted)]">
-                        输入按构成比例严格对齐真实输入账单
+                        {detail.allocation_mode === "proportional"
+                          ? "按 Token 比例均摊输入账单"
+                          : "前缀缓存感知分摊（贴近真实账单）"}
                       </span>
                     </div>
                     <div className="flex h-3 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
@@ -259,6 +257,8 @@ export function DetailDrawer({
                                           chTags.push(`System +${formatExactTokens(plug.channels.system)}`);
                                         if (plug.channels.extra > 0)
                                           chTags.push(`附加块 +${formatExactTokens(plug.channels.extra)}`);
+                                        if ((plug.channels.prompt ?? 0) > 0)
+                                          chTags.push(`Prompt +${formatExactTokens(plug.channels.prompt)}`);
                                         if (plug.channels.history > 0)
                                           chTags.push(`历史 +${formatExactTokens(plug.channels.history)}`);
                                         if (plug.channels.tools > 0)
@@ -394,7 +394,7 @@ export function DetailDrawer({
                   <span className="text-[var(--text-secondary)]">
                     {detail.price_source === "custom"
                       ? `已配置单价 (${detail.matched_key})`
-                      : "未配置单价（请在「模型单价」中配置）"}
+                      : "未配置单价（请在「单价与设置」中配置）"}
                   </span>
                 </div>
                 {detail.matched_period && (
@@ -432,6 +432,14 @@ export function DetailDrawer({
                     </span>
                   </div>
                 )}
+                <div className="flex justify-between">
+                  <span>输入费用分摊算法</span>
+                  <span className="text-[var(--text-secondary)]">
+                    {detail.allocation_mode === "proportional"
+                      ? "按 Token 比例均摊"
+                      : "前缀缓存感知分摊"}
+                  </span>
+                </div>
                 <div className="flex justify-between">
                   <span>原始 UMO 标识</span>
                   <span className="max-w-[280px] truncate font-mono text-[var(--text-secondary)]">

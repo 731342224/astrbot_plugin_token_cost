@@ -1,10 +1,10 @@
 import {
-  Check,
   ChevronLeft,
   ChevronRight,
   Download,
   FilterX,
   Search,
+  Settings,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -16,14 +16,6 @@ import {
   type CurrencyCode,
   type RecordsResponse,
 } from "../lib/types";
-
-const RETENTION_OPTIONS = [
-  { value: 30, label: "保留近 30 天" },
-  { value: 60, label: "保留近 60 天（默认）" },
-  { value: 90, label: "保留近 90 天" },
-  { value: 180, label: "保留近 180 天" },
-  { value: 0, label: "永久保留" },
-];
 
 interface RecordsViewProps {
   data: RecordsResponse | null;
@@ -40,7 +32,7 @@ interface RecordsViewProps {
   onClearFilters: () => void;
   onPageChange: (p: number) => void;
   onSelectRecord: (id: number) => void;
-  onRetainDaysChange: (days: number) => Promise<void>;
+  onGoToSettings: () => void;
   onExportCsv: () => Promise<void>;
   onClearRecords: () => Promise<number>;
 }
@@ -60,12 +52,10 @@ export function RecordsView({
   onClearFilters,
   onPageChange,
   onSelectRecord,
-  onRetainDaysChange,
+  onGoToSettings,
   onExportCsv,
   onClearRecords,
 }: RecordsViewProps) {
-  const [savingRetain, setSavingRetain] = useState(false);
-  const [retainSaved, setRetainSaved] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportSaved, setExportSaved] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -75,17 +65,8 @@ export function RecordsView({
   const pageSize = data?.page_size ?? 25;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const hasFilters = Boolean(modelFilter || umoFilter || searchQuery);
-
-  const handleRetainChange = async (days: number) => {
-    setSavingRetain(true);
-    try {
-      await onRetainDaysChange(days);
-      setRetainSaved(true);
-      window.setTimeout(() => setRetainSaved(false), 2200);
-    } finally {
-      setSavingRetain(false);
-    }
-  };
+  const storedCount = data?.stored_records_count ?? total;
+  const retainDays = data?.retain_days ?? 60;
 
   const handleExportClick = async () => {
     setExporting(true);
@@ -112,10 +93,10 @@ export function RecordsView({
 
   return (
     <div className="space-y-4">
-      {/* Filter Bar */}
-      <div className="card-surface flex flex-wrap items-center justify-between gap-3 p-3.5">
-        <div className="flex flex-wrap items-center gap-2.5 flex-1">
-          <div className="relative min-w-[200px] flex-1 max-w-xs">
+      {/* Filter & Actions Bar */}
+      <div className="card-surface flex flex-col gap-3 p-3.5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-2 flex-1">
+          <div className="relative min-w-[180px] flex-1 max-w-xs">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               type="text"
@@ -142,7 +123,7 @@ export function RecordsView({
           <select
             value={umoFilter}
             onChange={(e) => onUmoFilterChange(e.target.value)}
-            className="h-8 max-w-[220px] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+            className="h-8 max-w-[200px] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           >
             <option value="">全部会话</option>
             {(data?.available_sessions ?? []).map((s) => (
@@ -164,35 +145,19 @@ export function RecordsView({
           )}
         </div>
 
-        {/* Right: Retention setting + Export + Clear + Legend */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs">
-            <span className="text-[11px] text-[var(--text-muted)]">
-              记录保留（已存 {data?.stored_records_count ?? total} 条）:
+        {/* Right: Retention link pill + Export + Clear + Legend */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onGoToSettings}
+            title="前往「单价与设置」自定义保留天数与隐私设置"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors tabular-nums"
+          >
+            <Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span>
+              已存 {storedCount} 条 · {retainDays === 0 ? "永久保留" : `保留 ${retainDays} 天`}
             </span>
-            <select
-              disabled={savingRetain}
-              value={data?.retain_days ?? 60}
-              onChange={(e) => handleRetainChange(Number(e.target.value))}
-              className="bg-transparent text-xs font-medium text-[var(--text-primary)] focus:outline-none disabled:opacity-50"
-            >
-              {RETENTION_OPTIONS.map((opt) => (
-                <option
-                  key={opt.value}
-                  value={opt.value}
-                  className="bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                >
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            {retainSaved && (
-              <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                <Check className="h-3 w-3" />
-                已保存
-              </span>
-            )}
-          </div>
+          </button>
 
           <button
             type="button"
@@ -208,7 +173,7 @@ export function RecordsView({
           {!confirmClear ? (
             <button
               type="button"
-              disabled={clearing || (data?.stored_records_count ?? total) === 0}
+              disabled={clearing || storedCount === 0}
               onClick={() => setConfirmClear(true)}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/5 px-2.5 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-500/10 disabled:opacity-45 dark:text-rose-400"
               title="清空插件本地存储的对话明细记录"
@@ -240,7 +205,7 @@ export function RecordsView({
             </div>
           )}
 
-          <div className="hidden 2xl:flex items-center gap-2.5 text-[11px] text-[var(--text-muted)]">
+          <div className="hidden 2xl:flex items-center gap-2.5 pl-1 text-[11px] text-[var(--text-muted)]">
             {BREAKDOWN_META.slice(0, 6).map((m) => (
               <span key={m.key} className="inline-flex items-center gap-1">
                 <span className="h-2 w-2 rounded-sm" style={{ backgroundColor: m.color }} />
@@ -251,9 +216,10 @@ export function RecordsView({
         </div>
       </div>
 
-      {/* Table */}
+      {/* Records List Container */}
       <div className="card-surface overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 text-[11px] font-medium text-[var(--text-muted)]">
@@ -298,13 +264,6 @@ export function RecordsView({
                       <span className="inline-block rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
                         {row.model}
                       </span>
-                      {row.source_type === "plugin_bg" && (
-                        <div className="mt-1">
-                          <span className="inline-block rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
-                            后台/插件调用
-                          </span>
-                        </div>
-                      )}
                       {row.matched_period && (
                         <div className="mt-1">
                           <span className="inline-block rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
@@ -317,13 +276,7 @@ export function RecordsView({
                     <td className="px-3 py-3 align-middle max-w-[240px]">
                       <div className="truncate text-[var(--text-secondary)]">
                         {row.prompt_preview || (
-                          <span className="text-[var(--text-muted)] italic">
-                            {row.source_type === "plugin_bg"
-                              ? `后台/插件调用${row.agent_type ? ` (${row.agent_type})` : ""}`
-                              : row.is_native_legacy
-                                ? "历史统计（无输入摘要）"
-                                : "（无文本摘要）"}
-                          </span>
+                          <span className="text-[var(--text-muted)] italic">（无文本摘要）</span>
                         )}
                       </div>
                       {row.has_attribution && row.plugin_injected_tokens > 0 && (
@@ -353,7 +306,7 @@ export function RecordsView({
                             })}
                           </div>
                           <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)] tabular-nums">
-                            <span>查看 9 维拆解 →</span>
+                            <span>查看 10 维拆解 →</span>
                             {row.output_reasoning > 0 && (
                               <span className="text-pink-500">
                                 思考 {formatTokens(row.output_reasoning)}
@@ -405,20 +358,106 @@ export function RecordsView({
           </table>
         </div>
 
+        {/* Mobile Cards Layout */}
+        <div className="divide-y divide-[var(--border-hairline)] md:hidden">
+          {loading && !data ? (
+            <div className="py-12 text-center text-xs text-[var(--text-muted)]">
+              正在加载对话明细…
+            </div>
+          ) : !data || data.items.length === 0 ? (
+            <div className="py-12 text-center text-xs text-[var(--text-muted)]">
+              当前筛选条件下暂无对话记录
+            </div>
+          ) : (
+            data.items.map((row) => (
+              <button
+                key={row.id}
+                type="button"
+                onClick={() => onSelectRecord(row.id)}
+                className="w-full px-4 py-3.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold tabular-nums text-[var(--text-primary)]">
+                        {formatDateTime(row.created_at)}
+                      </span>
+                      <span className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {row.model}
+                      </span>
+                      {row.matched_period && (
+                        <span className="rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                          {row.matched_period.name}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                      {row.session_label}
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right tabular-nums">
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">
+                      {formatCost(row.cost_usd, currency, usdToCny)}
+                    </div>
+                    {row.cache_savings_usd > 0 && (
+                      <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                        省 {formatCost(row.cache_savings_usd, currency, usdToCny)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {row.prompt_preview && (
+                  <div className="mt-2 truncate rounded-md bg-[var(--bg-subtle)]/70 px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
+                    “{row.prompt_preview}”
+                  </div>
+                )}
+
+                {row.has_attribution && row.segments.length > 0 && (
+                  <div className="mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                    {row.segments.map((seg) => {
+                      const meta = BREAKDOWN_META_MAP[seg.key];
+                      return (
+                        <div
+                          key={seg.key}
+                          style={{
+                            width: `${Math.max(seg.pct, 1)}%`,
+                            backgroundColor: meta?.color ?? "#64748B",
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <span>
+                    {formatTokens(row.total_tokens)} tok（入 {formatTokens(row.input_total)} / 出{" "}
+                    {formatTokens(row.output_total)}）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {row.input_cached > 0 && (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        命中 {formatPct(row.cache_hit_rate)}
+                      </span>
+                    )}
+                    {row.plugin_injected_tokens > 0 && (
+                      <span className="text-violet-600 dark:text-violet-400">
+                        插件 {formatTokens(row.plugin_injected_tokens)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </button>
+            ))
+          )}
+        </div>
+
         {/* Pagination */}
         <div className="flex items-center justify-between border-t border-[var(--border-hairline)] px-4 py-2.5 text-xs text-[var(--text-muted)] tabular-nums">
-          <div className="flex flex-wrap items-center gap-2">
-            <span>
-              共 {total} 条记录 · 第 {page} / {totalPages} 页
-            </span>
-            {data?.retain_days !== undefined && (
-              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px]">
-                {data.retain_days === 0
-                  ? `永久保存（已存 ${data.stored_records_count ?? total} 条）`
-                  : `保留近 ${data.retain_days} 天（已存 ${data.stored_records_count ?? total} 条）`}
-              </span>
-            )}
-          </div>
+          <span>
+            共 {total} 条记录 · 第 {page} / {totalPages} 页
+          </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"

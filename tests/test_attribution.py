@@ -40,27 +40,33 @@ class AttributionTests(unittest.TestCase):
         )
         initial = snapshot_request(req)
 
-        # Simulate other plugins injecting system, extra, tools, and history
+        # Simulate other plugins injecting system, extra, prompt, tools, and history + KB RAG
+        req.prompt += "\n[插件模板补充上下文]"
         req.system_prompt += "\n[记忆插件] 用户喜欢简洁回答，偏好摄氏度。"
         req.extra_user_content_parts.append(SimpleNamespace(type="text", text="当前时间: 2026-12-07 10:00"))
+        req.extra_user_content_parts.append(SimpleNamespace(type="text", text="知识库参考资料：AstrBot 支持插件扩展。"))
         req.contexts.append({"role": "system", "content": "插件插入的一条长期记忆背景"})
+        req.contexts.append({"role": "user", "content": "插件插入的历史对话上下文"})
         req.func_tool.func_list.append({"name": "search", "description": "网页搜索", "parameters": {}})
 
         final = snapshot_request(req)
         delta = compute_attribution_delta(initial, final)
 
         self.assertGreater(delta["user_text"], 0)
-        self.assertEqual(delta["user_media"], 85)
+        self.assertEqual(delta["user_media"], 300)
         self.assertGreater(delta["history_chat"], 0)
         self.assertGreater(delta["history_tool"], 0)
+        self.assertGreater(delta["knowledge_base"], 0)
         self.assertGreater(delta["injected_system"], 0)
         self.assertGreater(delta["injected_extra"], 0)
+        self.assertGreater(delta["injected_prompt"], 0)
         self.assertGreater(delta["injected_tools"], 0)
         self.assertGreater(delta["injected_history"], 0)
         self.assertEqual(
             delta["plugin_injected"],
             delta["injected_system"]
             + delta["injected_extra"]
+            + delta["injected_prompt"]
             + delta["injected_tools"]
             + delta["injected_history"],
         )
@@ -68,14 +74,16 @@ class AttributionTests(unittest.TestCase):
     def test_proportional_allocation_invariants(self) -> None:
         est = {
             "user_text": 20,
-            "user_media": 85,
+            "user_media": 300,
             "system_base": 100,
             "history_chat": 300,
             "history_tool": 50,
             "tools_base": 120,
+            "knowledge_base": 60,
             "plugin_injected": 180,
             "injected_system": 40,
-            "injected_extra": 90,
+            "injected_extra": 70,
+            "injected_prompt": 20,
             "injected_tools": 30,
             "injected_history": 20,
             "by_plugin": [
@@ -84,63 +92,94 @@ class AttributionTests(unittest.TestCase):
                     "display_name": "长期记忆",
                     "total": 100,
                     "system": 30,
-                    "extra": 50,
+                    "extra": 40,
+                    "prompt": 10,
                     "tools": 0,
                     "history": 20,
                 },
                 {
-                    "name": "astrbot_plugin_kb",
-                    "display_name": "知识库",
+                    "name": "astrbot_plugin_search",
+                    "display_name": "网页搜索",
                     "total": 50,
                     "system": 0,
-                    "extra": 40,
+                    "extra": 30,
+                    "prompt": 10,
                     "tools": 10,
                     "history": 0,
                 },
             ],
         }
         price = {"input": 3.0, "input_cached": 0.3, "output": 15.0, "currency": "USD"}
-        res = allocate_turn_breakdown(
+        # 800 cached / 852 uncached: prefix (system+tools+history = 570/1130 ≈ 833 tok) consumes cached hits,
+        # so tail plugin_injected & user_text pay mostly uncached rate under prefix_cache mode.
+        res_prefix = allocate_turn_breakdown(
             est,
-            real_input_other=412,
-            real_input_cached=1240,
+            real_input_other=852,
+            real_input_cached=800,
             real_output_total=500,
             real_output_reasoning=150,
             price=price,
             usd_to_cny=7.2,
+            allocation_mode="prefix_cache",
+        )
+        res_prop = allocate_turn_breakdown(
+            est,
+            real_input_other=852,
+            real_input_cached=800,
+            real_output_total=500,
+            real_output_reasoning=150,
+            price=price,
+            usd_to_cny=7.2,
+            allocation_mode="proportional",
         )
 
-        self.assertTrue(res["has_attribution"])
-        bd = res["breakdown"]
-        sub = res["plugin_injected_sub"]
-
-        # Allocated input tokens must sum strictly to real input total
-        alloc_in_sum = sum(bd[d]["tokens"] for d in INPUT_DIMENSIONS)
-        self.assertEqual(alloc_in_sum, 412 + 1240)
-
-        # Sub-channels must sum strictly to plugin_injected tokens
-        self.assertEqual(sum(sub[s]["tokens"] for s in PLUGIN_SUB_DIMENSIONS), bd["plugin_injected"]["tokens"])
-
-        # Per-plugin breakdown (including residual __other__) must sum strictly to plugin_injected
-        by_plugin = res["plugin_injected_by_plugin"]
-        self.assertEqual(len(by_plugin), 3)
-        self.assertEqual(by_plugin[0]["display_name"], "长期记忆")
-        self.assertEqual(sum(p["tokens"] for p in by_plugin), bd["plugin_injected"]["tokens"])
-        self.assertAlmostEqual(
-            sum(p["cost_usd"] for p in by_plugin),
-            bd["plugin_injected"]["cost_usd"],
-            places=12,
+        # Total turn cost is 100% identical across both modes
+        self.assertAlmostEqual(res_prefix["cost_usd"], res_prop["cost_usd"], places=12)
+        # Prefix-cache mode assigns higher cost to uncached tail plugin_injected & lower cost to cached system_base
+        self.assertGreater(
+            res_prefix["breakdown"]["plugin_injected"]["cost_usd"],
+            res_prop["breakdown"]["plugin_injected"]["cost_usd"],
+        )
+        self.assertLess(
+            res_prefix["breakdown"]["system_base"]["cost_usd"],
+            res_prop["breakdown"]["system_base"]["cost_usd"],
         )
 
-        # Output split invariant
-        self.assertEqual(bd["output_reasoning"]["tokens"], 150)
-        self.assertEqual(bd["output_reply"]["tokens"], 350)
+        for res in (res_prefix, res_prop):
+            self.assertTrue(res["has_attribution"])
+            bd = res["breakdown"]
+            sub = res["plugin_injected_sub"]
 
-        # Cost sum invariant
-        expected_cost = (412 * 3.0 + 1240 * 0.3 + 500 * 15.0) / 1_000_000.0
-        alloc_cost_sum = sum(bd[d]["cost_usd"] for d in bd)
-        self.assertAlmostEqual(res["cost_usd"], expected_cost, places=12)
-        self.assertAlmostEqual(alloc_cost_sum, expected_cost, places=12)
+            # Allocated input tokens must sum strictly to real input total
+            alloc_in_sum = sum(bd[d]["tokens"] for d in INPUT_DIMENSIONS)
+            self.assertEqual(alloc_in_sum, 852 + 800)
+
+            # Sub-channels must sum strictly to plugin_injected tokens
+            self.assertEqual(
+                sum(sub[s]["tokens"] for s in PLUGIN_SUB_DIMENSIONS),
+                bd["plugin_injected"]["tokens"],
+            )
+
+            # Per-plugin breakdown (including residual __other__) must sum strictly to plugin_injected
+            by_plugin = res["plugin_injected_by_plugin"]
+            self.assertEqual(len(by_plugin), 3)
+            self.assertEqual(by_plugin[0]["display_name"], "长期记忆")
+            self.assertEqual(sum(p["tokens"] for p in by_plugin), bd["plugin_injected"]["tokens"])
+            self.assertAlmostEqual(
+                sum(p["cost_usd"] for p in by_plugin),
+                bd["plugin_injected"]["cost_usd"],
+                places=12,
+            )
+
+            # Output split invariant
+            self.assertEqual(bd["output_reasoning"]["tokens"], 150)
+            self.assertEqual(bd["output_reply"]["tokens"], 350)
+
+            # Cost sum invariant
+            expected_cost = (852 * 3.0 + 800 * 0.3 + 500 * 15.0) / 1_000_000.0
+            alloc_cost_sum = sum(bd[d]["cost_usd"] for d in bd)
+            self.assertAlmostEqual(res["cost_usd"], expected_cost, places=12)
+            self.assertAlmostEqual(alloc_cost_sum, expected_cost, places=12)
 
     def test_extract_response_usage_vendors(self) -> None:
         # DeepSeek / OpenAI style where input_cached=0 in AstrBot usage, but prompt_cache_hit_tokens is present

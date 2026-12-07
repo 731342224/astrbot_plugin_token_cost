@@ -11,6 +11,7 @@ interface OverviewViewProps {
   usdToCny: number;
   onDrillModel: (model: string) => void;
   onDrillSession: (umo: string) => void;
+  onDrillPlugin: (pluginName: string) => void;
 }
 
 export function OverviewView({
@@ -19,6 +20,7 @@ export function OverviewView({
   usdToCny,
   onDrillModel,
   onDrillSession,
+  onDrillPlugin,
 }: OverviewViewProps) {
   if (!data) {
     return (
@@ -199,7 +201,7 @@ export function OverviewView({
                 插件注入花费 Top 榜
               </h3>
               <p className="text-xs text-[var(--text-muted)]">
-                统计各插件通过 System / 附加块 / 历史消息 / 工具 Schema 注入上下文产生的估算 Token 与花费
+                点击任意插件查看它在全部对话中的每次注入细分
               </p>
             </div>
           </div>
@@ -210,7 +212,7 @@ export function OverviewView({
 
         {pluginInjectedList.length === 0 ? (
           <div className="py-8 text-center text-xs text-[var(--text-muted)]">
-            暂无插件注入归因记录（当其他插件向模型上下文注入系统提示、记忆/RAG 或动态工具时将自动展示）
+            暂无插件注入归因记录（当其他插件向模型上下文注入系统提示、记忆或动态工具时将自动展示）
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
@@ -222,13 +224,16 @@ export function OverviewView({
               const channels = [
                 { label: "Extra", val: plug.channels?.extra ?? 0 },
                 { label: "System", val: plug.channels?.system ?? 0 },
+                { label: "Prompt", val: plug.channels?.prompt ?? 0 },
                 { label: "工具", val: plug.channels?.tools ?? 0 },
                 { label: "历史", val: plug.channels?.history ?? 0 },
               ].filter((c) => c.val > 0);
               return (
-                <div
+                <button
                   key={`${plug.name}-${idx}`}
-                  className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2.5"
+                  type="button"
+                  onClick={() => onDrillPlugin(plug.name)}
+                  className="group w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/40 px-3 py-2.5 text-left transition-colors hover:border-violet-500/40 hover:bg-[var(--bg-subtle)]"
                 >
                   <div className="flex items-start justify-between gap-2 text-xs">
                     <div className="min-w-0">
@@ -239,11 +244,7 @@ export function OverviewView({
                         <span className="truncate font-medium text-[var(--text-primary)]">
                           {plug.display_name || plug.name}
                         </span>
-                        {plug.name && plug.name !== plug.display_name && (
-                          <span className="hidden truncate font-mono text-[10px] text-[var(--text-muted)] sm:inline">
-                            {plug.name}
-                          </span>
-                        )}
+                        <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100" />
                       </div>
                     </div>
                     <div className="shrink-0 tabular-nums text-right">
@@ -278,7 +279,7 @@ export function OverviewView({
                       ))}
                     </div>
                   )}
-                </div>
+                </button>
               );
             })}
           </div>

@@ -1,7 +1,9 @@
 import type {
+  AllocationMode,
   BreakdownDimensionKey,
   CurrencyCode,
   PluginSubDimensionKey,
+  PluginsResponse,
   PriceRule,
   PricingResponse,
   RecordsResponse,
@@ -103,11 +105,15 @@ const mockState: {
   currency: CurrencyCode;
   usd_to_cny: number;
   retain_days: number;
+  record_prompt_preview: boolean;
+  allocation_mode: AllocationMode;
   custom_pricing: Record<string, PriceRule>;
 } = {
   currency: "CNY",
   usd_to_cny: 7.2,
   retain_days: 60,
+  record_prompt_preview: true,
+  allocation_mode: "prefix_cache",
   custom_pricing: {
     "deepseek-chat": {
       input: 2.0,
@@ -166,53 +172,48 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
       currency: "USD",
     },
     has_attribution: true,
+    allocation_mode: "prefix_cache",
     is_native_legacy: false,
     source_type: "chat",
     plugin_injected_tokens: 3940,
-    plugin_injected_cost_usd: 0.003835,
+    plugin_injected_cost_usd: 0.0089,
     currency: "CNY",
     usd_to_cny: 7.2,
     breakdown: {
-      user_text: { tokens: 120, cost_usd: 0.000117, pct: 0.67 },
+      user_text: { tokens: 120, cost_usd: 0.00036, pct: 0.94 },
       user_media: { tokens: 0, cost_usd: 0, pct: 0 },
-      plugin_injected: { tokens: 3940, cost_usd: 0.003835, pct: 21.89 },
-      history_chat: { tokens: 7420, cost_usd: 0.007223, pct: 41.22 },
-      history_tool: { tokens: 1480, cost_usd: 0.001441, pct: 8.22 },
-      system_base: { tokens: 1620, cost_usd: 0.001577, pct: 9.0 },
-      tools_base: { tokens: 1940, cost_usd: 0.001888, pct: 10.78 },
-      output_reasoning: { tokens: 420, cost_usd: 0.0063, pct: 2.33 },
-      output_reply: { tokens: 1060, cost_usd: 0.0159, pct: 5.89 },
+      knowledge_base: { tokens: 930, cost_usd: 0.00279, pct: 7.29 },
+      plugin_injected: { tokens: 3010, cost_usd: 0.0089, pct: 23.25 },
+      history_chat: { tokens: 7420, cost_usd: 0.002226, pct: 5.82 },
+      history_tool: { tokens: 1480, cost_usd: 0.000444, pct: 1.16 },
+      system_base: { tokens: 1620, cost_usd: 0.000486, pct: 1.27 },
+      tools_base: { tokens: 1940, cost_usd: 0.000582, pct: 1.52 },
+      output_reasoning: { tokens: 420, cost_usd: 0.0063, pct: 16.46 },
+      output_reply: { tokens: 1060, cost_usd: 0.0159, pct: 41.55 },
     },
     plugin_injected_sub: {
-      injected_extra: { tokens: 2450, cost_usd: 0.002385, pct: 13.61 },
-      injected_system: { tokens: 780, cost_usd: 0.000759, pct: 4.33 },
-      injected_history: { tokens: 430, cost_usd: 0.000419, pct: 2.39 },
-      injected_tools: { tokens: 280, cost_usd: 0.000272, pct: 1.56 },
+      injected_extra: { tokens: 1520, cost_usd: 0.00449, pct: 11.74 },
+      injected_system: { tokens: 780, cost_usd: 0.00231, pct: 6.02 },
+      injected_prompt: { tokens: 120, cost_usd: 0.00035, pct: 0.93 },
+      injected_history: { tokens: 310, cost_usd: 0.00092, pct: 2.4 },
+      injected_tools: { tokens: 280, cost_usd: 0.00083, pct: 2.16 },
     },
     plugin_injected_by_plugin: [
       {
         name: "astrbot_plugin_memory",
         display_name: "长期记忆助手",
         tokens: 2210,
-        cost_usd: 0.002151,
-        pct: 11.86,
-        channels: { system: 420, extra: 1520, tools: 0, history: 270 },
-      },
-      {
-        name: "astrbot_plugin_knowledge_base",
-        display_name: "知识库 RAG 检索",
-        tokens: 1250,
-        cost_usd: 0.001217,
-        pct: 6.71,
-        channels: { system: 0, extra: 930, tools: 160, history: 160 },
+        cost_usd: 0.00653,
+        pct: 17.07,
+        channels: { system: 420, extra: 1520, prompt: 120, tools: 0, history: 150 },
       },
       {
         name: "astrbot_plugin_context_time",
         display_name: "群聊时间与环境增强",
-        tokens: 480,
-        cost_usd: 0.000467,
-        pct: 2.58,
-        channels: { system: 360, extra: 0, tools: 120, history: 0 },
+        tokens: 800,
+        cost_usd: 0.00237,
+        pct: 6.18,
+        channels: { system: 360, extra: 0, prompt: 0, tools: 280, history: 160 },
       },
     ],
     segments: [],
@@ -249,6 +250,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     },
     price_used: { input: 0.28, input_cached: 0.028, output: 0.42, currency: "USD" },
     has_attribution: true,
+    allocation_mode: "prefix_cache",
     is_native_legacy: false,
     plugin_injected_tokens: 1620,
     plugin_injected_cost_usd: 0.000154,
@@ -257,6 +259,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     breakdown: {
       user_text: { tokens: 95, cost_usd: 0.000009, pct: 0.99 },
       user_media: { tokens: 0, cost_usd: 0, pct: 0 },
+      knowledge_base: { tokens: 0, cost_usd: 0, pct: 0 },
       plugin_injected: { tokens: 1620, cost_usd: 0.000154, pct: 16.86 },
       history_chat: { tokens: 2840, cost_usd: 0.000269, pct: 29.55 },
       history_tool: { tokens: 560, cost_usd: 0.000053, pct: 5.83 },
@@ -268,6 +271,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     plugin_injected_sub: {
       injected_extra: { tokens: 1120, cost_usd: 0.000106, pct: 11.65 },
       injected_system: { tokens: 340, cost_usd: 0.000032, pct: 3.54 },
+      injected_prompt: { tokens: 0, cost_usd: 0, pct: 0 },
       injected_history: { tokens: 160, cost_usd: 0.000016, pct: 1.66 },
       injected_tools: { tokens: 0, cost_usd: 0, pct: 0 },
     },
@@ -296,6 +300,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     matched_key: "gpt-5-mini",
     price_used: { input: 0.25, input_cached: 0.025, output: 2.0, currency: "USD" },
     has_attribution: true,
+    allocation_mode: "prefix_cache",
     is_native_legacy: false,
     plugin_injected_tokens: 1890,
     plugin_injected_cost_usd: 0.000161,
@@ -304,6 +309,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     breakdown: {
       user_text: { tokens: 65, cost_usd: 0.000006, pct: 0.69 },
       user_media: { tokens: 850, cost_usd: 0.000072, pct: 8.97 },
+      knowledge_base: { tokens: 0, cost_usd: 0, pct: 0 },
       plugin_injected: { tokens: 1890, cost_usd: 0.000161, pct: 19.94 },
       history_chat: { tokens: 3420, cost_usd: 0.000292, pct: 36.08 },
       history_tool: { tokens: 415, cost_usd: 0.000035, pct: 4.38 },
@@ -315,6 +321,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     plugin_injected_sub: {
       injected_extra: { tokens: 1240, cost_usd: 0.000106, pct: 13.08 },
       injected_system: { tokens: 450, cost_usd: 0.000038, pct: 4.75 },
+      injected_prompt: { tokens: 0, cost_usd: 0, pct: 0 },
       injected_history: { tokens: 0, cost_usd: 0, pct: 0 },
       injected_tools: { tokens: 200, cost_usd: 0.000017, pct: 2.11 },
     },
@@ -343,6 +350,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     matched_key: "gemini-2.5-flash",
     price_used: { input: 0.3, input_cached: 0.03, output: 2.5, currency: "USD" },
     has_attribution: true,
+    allocation_mode: "prefix_cache",
     is_native_legacy: false,
     source_type: "chat",
     plugin_injected_tokens: 1340,
@@ -352,6 +360,7 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     breakdown: {
       user_text: { tokens: 70, cost_usd: 0.000009, pct: 1.24 },
       user_media: { tokens: 0, cost_usd: 0, pct: 0 },
+      knowledge_base: { tokens: 420, cost_usd: 0.000126, pct: 6.47 },
       plugin_injected: { tokens: 1340, cost_usd: 0.000176, pct: 23.8 },
       history_chat: { tokens: 1760, cost_usd: 0.000231, pct: 31.26 },
       history_tool: { tokens: 620, cost_usd: 0.000081, pct: 11.01 },
@@ -363,57 +372,9 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     plugin_injected_sub: {
       injected_extra: { tokens: 820, cost_usd: 0.000108, pct: 14.56 },
       injected_system: { tokens: 260, cost_usd: 0.000034, pct: 4.62 },
+      injected_prompt: { tokens: 0, cost_usd: 0, pct: 0 },
       injected_history: { tokens: 120, cost_usd: 0.000016, pct: 2.13 },
       injected_tools: { tokens: 140, cost_usd: 0.000018, pct: 2.49 },
-    },
-    segments: [],
-  },
-  {
-    id: -19,
-    created_at: new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
-    umo: "aiocqhttp:GroupMessage:884210394",
-    session_label: "aiocqhttp · 群聊 (8842…0394)",
-    provider_id: "deepseek_main",
-    model: "deepseek-chat",
-    prompt_preview: "",
-    input_other: 2200,
-    input_cached: 800,
-    cache_creation: 0,
-    input_total: 3000,
-    output_total: 420,
-    output_reasoning: 0,
-    total_tokens: 3420,
-    cache_hit_rate: 26.67,
-    cost_usd: 0.000808,
-    cache_savings_usd: 0.0002,
-    priced: true,
-    price_source: "custom",
-    matched_key: "deepseek-chat",
-    price_used: { input: 2.0, input_cached: 0.2, output: 3.0, currency: "CNY" },
-    has_attribution: false,
-    is_native_legacy: false,
-    source_type: "plugin_bg",
-    agent_type: "memory_summarizer",
-    plugin_injected_tokens: 0,
-    plugin_injected_cost_usd: null,
-    currency: "CNY",
-    usd_to_cny: 7.2,
-    breakdown: {
-      user_text: { tokens: 0, cost_usd: 0, pct: 0 },
-      user_media: { tokens: 0, cost_usd: 0, pct: 0 },
-      plugin_injected: { tokens: 0, cost_usd: 0, pct: 0 },
-      history_chat: { tokens: 0, cost_usd: 0, pct: 0 },
-      history_tool: { tokens: 0, cost_usd: 0, pct: 0 },
-      system_base: { tokens: 0, cost_usd: 0, pct: 0 },
-      tools_base: { tokens: 0, cost_usd: 0, pct: 0 },
-      output_reasoning: { tokens: 0, cost_usd: 0, pct: 0 },
-      output_reply: { tokens: 420, cost_usd: 0.000175, pct: 12.28 },
-    },
-    plugin_injected_sub: {
-      injected_extra: { tokens: 0, cost_usd: 0, pct: 0 },
-      injected_system: { tokens: 0, cost_usd: 0, pct: 0 },
-      injected_history: { tokens: 0, cost_usd: 0, pct: 0 },
-      injected_tools: { tokens: 0, cost_usd: 0, pct: 0 },
     },
     segments: [],
   },
@@ -461,27 +422,31 @@ export function createDevMockBridge(): PluginBridge {
         const dims: Record<BreakdownDimensionKey, { tokens: number; cost_usd: number; pct: number }> = {
           user_text: { tokens: 12400, cost_usd: 0.042, pct: 2.2 },
           user_media: { tokens: 29800, cost_usd: 0.114, pct: 6.0 },
-          plugin_injected: { tokens: 228000, cost_usd: 0.418, pct: 22.0 },
-          history_chat: { tokens: 382000, cost_usd: 0.684, pct: 36.0 },
-          history_tool: { tokens: 71000, cost_usd: 0.133, pct: 7.0 },
-          system_base: { tokens: 96000, cost_usd: 0.171, pct: 9.0 },
-          tools_base: { tokens: 85000, cost_usd: 0.152, pct: 8.0 },
+          knowledge_base: { tokens: 78000, cost_usd: 0.245, pct: 12.9 },
+          plugin_injected: { tokens: 228000, cost_usd: 0.528, pct: 27.8 },
+          history_chat: { tokens: 382000, cost_usd: 0.454, pct: 23.9 },
+          history_tool: { tokens: 71000, cost_usd: 0.095, pct: 5.0 },
+          system_base: { tokens: 96000, cost_usd: 0.121, pct: 6.4 },
+          tools_base: { tokens: 85000, cost_usd: 0.115, pct: 6.0 },
           output_reasoning: { tokens: 49200, cost_usd: 0.076, pct: 4.0 },
           output_reply: { tokens: 81800, cost_usd: 0.11, pct: 5.8 },
         };
         const sub: Record<PluginSubDimensionKey, { tokens: number; cost_usd: number; pct: number }> = {
-          injected_extra: { tokens: 141000, cost_usd: 0.258, pct: 13.6 },
-          injected_system: { tokens: 49000, cost_usd: 0.09, pct: 4.7 },
-          injected_history: { tokens: 24000, cost_usd: 0.044, pct: 2.3 },
-          injected_tools: { tokens: 14000, cost_usd: 0.026, pct: 1.4 },
+          injected_extra: { tokens: 132000, cost_usd: 0.305, pct: 16.05 },
+          injected_system: { tokens: 49000, cost_usd: 0.113, pct: 5.95 },
+          injected_prompt: { tokens: 9000, cost_usd: 0.022, pct: 1.16 },
+          injected_history: { tokens: 24000, cost_usd: 0.056, pct: 2.95 },
+          injected_tools: { tokens: 14000, cost_usd: 0.032, pct: 1.69 },
         };
         const summary: SummaryResponse = {
           range,
           currency: mockState.currency,
           usd_to_cny: mockState.usd_to_cny,
           retain_days: mockState.retain_days,
+          record_prompt_preview: mockState.record_prompt_preview,
+          allocation_mode: mockState.allocation_mode,
           stored_records_count: 223,
-          plugin_version: "1.5.0",
+          plugin_version: "2.1.0",
           timezone: "Asia/Shanghai",
           last_updated: new Date().toISOString(),
           kpis: {
@@ -565,6 +530,94 @@ export function createDevMockBridge(): PluginBridge {
         };
         return { success: true, data: summary };
       }
+      if (endpoint === "plugins") {
+        const range = (String(params?.range || "7d") as TimeRangeKey) || "7d";
+        const pluginsList = [
+          {
+            name: "astrbot_plugin_mem",
+            display_name: "长期记忆助手",
+            calls: 118,
+            tokens: 118000,
+            avg_tokens: 1000,
+            cost_usd: 0.273,
+            avg_cost_usd: 0.00231,
+            pct: 14.37,
+            share_of_plugins_pct: 51.7,
+            channels: { system: 0, extra: 109000, prompt: 9000, tools: 0, history: 0 },
+          },
+          {
+            name: "astrbot_plugin_persona_plus",
+            display_name: "人设强化插件",
+            calls: 82,
+            tokens: 64000,
+            avg_tokens: 780,
+            cost_usd: 0.148,
+            avg_cost_usd: 0.0018,
+            pct: 7.79,
+            share_of_plugins_pct: 28.03,
+            channels: { system: 41000, extra: 23000, prompt: 0, tools: 0, history: 0 },
+          },
+          {
+            name: "astrbot_plugin_websearch",
+            display_name: "MCP 网络搜索",
+            calls: 34,
+            tokens: 46000,
+            avg_tokens: 1353,
+            cost_usd: 0.107,
+            avg_cost_usd: 0.00315,
+            pct: 5.63,
+            share_of_plugins_pct: 20.27,
+            channels: { system: 8000, extra: 0, prompt: 0, tools: 14000, history: 24000 },
+          },
+        ];
+        const reqPlugin = String(params?.plugin || "");
+        const selected = pluginsList.some((p) => p.name === reqPlugin) ? reqPlugin : pluginsList[0].name;
+        const resp: PluginsResponse = {
+          range,
+          currency: mockState.currency,
+          usd_to_cny: mockState.usd_to_cny,
+          allocation_mode: mockState.allocation_mode,
+          summary: {
+            total_dialogue_cost_usd: 1.9,
+            total_dialogue_tokens: 1145400,
+            total_calls: 223,
+            plugin_total_cost_usd: 0.528,
+            plugin_total_tokens: 228000,
+            plugin_share_pct: 27.79,
+            active_plugins_count: pluginsList.length,
+          },
+          trend: [
+            { bucket: "12-03", label: "12-03", total_dialogue_cost_usd: 0.22, total_plugin_cost_usd: 0.058, total_plugin_tokens: 25000, selected_plugin_cost_usd: 0.031, selected_plugin_tokens: 13400, calls: 26 },
+            { bucket: "12-04", label: "12-04", total_dialogue_cost_usd: 0.34, total_plugin_cost_usd: 0.095, total_plugin_tokens: 41000, selected_plugin_cost_usd: 0.052, selected_plugin_tokens: 22400, calls: 39 },
+            { bucket: "12-05", label: "12-05", total_dialogue_cost_usd: 0.29, total_plugin_cost_usd: 0.081, total_plugin_tokens: 34800, selected_plugin_cost_usd: 0.041, selected_plugin_tokens: 17600, calls: 34 },
+            { bucket: "12-06", label: "12-06", total_dialogue_cost_usd: 0.38, total_plugin_cost_usd: 0.112, total_plugin_tokens: 48200, selected_plugin_cost_usd: 0.059, selected_plugin_tokens: 25500, calls: 42 },
+            { bucket: "12-07", label: "12-07", total_dialogue_cost_usd: 0.21, total_plugin_cost_usd: 0.064, total_plugin_tokens: 27400, selected_plugin_cost_usd: 0.034, selected_plugin_tokens: 14600, calls: 27 },
+          ],
+          plugins: pluginsList,
+          selected_plugin: selected,
+          records: {
+            items: MOCK_RECORDS.map((r) => ({
+              id: r.id,
+              created_at: r.created_at,
+              umo: r.umo,
+              session_label: r.session_label,
+              model: r.model,
+              prompt_preview: r.prompt_preview,
+              turn_total_tokens: r.total_tokens,
+              turn_cost_usd: r.cost_usd,
+              plugin_tokens: r.plugin_injected_tokens,
+              plugin_cost_usd: r.plugin_injected_cost_usd,
+              plugin_pct_of_turn: 17.5,
+              channels: { system: 320, extra: 1120, prompt: 80, tools: 0, history: 140 },
+              matched_period: r.matched_period,
+            })),
+            total: MOCK_RECORDS.length,
+            page: 1,
+            page_size: 20,
+          },
+        };
+        return { success: true, data: resp };
+      }
       if (endpoint === "records") {
         const modelFilter = String(params?.model || "");
         const umoFilter = String(params?.umo || "");
@@ -638,6 +691,8 @@ export function createDevMockBridge(): PluginBridge {
           currency: mockState.currency,
           usd_to_cny: mockState.usd_to_cny,
           retain_days: mockState.retain_days,
+          record_prompt_preview: mockState.record_prompt_preview,
+          allocation_mode: mockState.allocation_mode,
           stored_records_count: 223,
           custom_pricing: mockState.custom_pricing,
           configured_models: [
@@ -666,6 +721,12 @@ export function createDevMockBridge(): PluginBridge {
         if (b.currency === "CNY" || b.currency === "USD") mockState.currency = b.currency;
         if (typeof b.usd_to_cny === "number" && b.usd_to_cny > 0) mockState.usd_to_cny = b.usd_to_cny;
         if (typeof b.retain_days === "number" && b.retain_days >= 0) mockState.retain_days = b.retain_days;
+        if (typeof b.record_prompt_preview === "boolean") {
+          mockState.record_prompt_preview = b.record_prompt_preview;
+        }
+        if (b.allocation_mode === "prefix_cache" || b.allocation_mode === "proportional") {
+          mockState.allocation_mode = b.allocation_mode;
+        }
         if (b.custom_pricing) mockState.custom_pricing = b.custom_pricing;
         return { success: true, data: { ...mockState } };
       }

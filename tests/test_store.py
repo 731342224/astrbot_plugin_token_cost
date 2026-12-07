@@ -1,8 +1,7 @@
-"""Tests for SQLite TurnStore, filtering, pruning, and summary aggregation."""
+"""Tests for SQLite TurnStore, filtering, pruning, summary, and plugin aggregation."""
 
 from __future__ import annotations
 
-import asyncio
 import sys
 import tempfile
 import unittest
@@ -15,14 +14,14 @@ if str(ROOT) not in sys.path:
 
 from astrbot_plugin_token_cost.store import (
     TurnStore,
+    aggregate_plugins,
     aggregate_summary,
-    dedupe_native_rows,
     format_session_label,
 )
 
 
 class StoreTests(unittest.IsolatedAsyncioTestCase):
-    async def test_insert_query_filter_and_prune(self) -> None:
+    async def test_insert_query_filter_prune_and_plugins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = TurnStore(Path(tmp) / "token_cost.db")
             await store.init()
@@ -55,11 +54,25 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                         "output_reasoning": 100,
                         "est": {
                             "user_text": 40,
+                            "knowledge_base": 120,
                             "plugin_injected": 600,
-                            "injected_extra": 450,
+                            "injected_extra": 400,
                             "injected_system": 150,
-                            "history_chat": 1000,
+                            "injected_prompt": 50,
+                            "history_chat": 880,
                             "system_base": 360,
+                            "by_plugin": [
+                                {
+                                    "name": "astrbot_plugin_mem",
+                                    "display_name": "长期记忆",
+                                    "total": 600,
+                                    "system": 150,
+                                    "extra": 400,
+                                    "prompt": 50,
+                                    "tools": 0,
+                                    "history": 0,
+                                }
+                            ],
                         },
                         "has_attribution": True,
                     }
@@ -83,6 +96,7 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 pricing_cfg = {
                     "currency": "CNY",
                     "usd_to_cny": 7.2,
+                    "allocation_mode": "prefix_cache",
                     "custom_pricing": {
                         "claude-sonnet-4.6": {
                             "input": 3.0,
@@ -99,66 +113,31 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(summary["kpis"]["cache_hit_rate"], 66.67, places=2)
                 self.assertGreater(summary["kpis"]["cost_usd"], 0.0)
                 self.assertGreater(
+                    summary["global_breakdown"]["dimensions"]["knowledge_base"]["tokens"], 0
+                )
+                self.assertGreater(
                     summary["global_breakdown"]["dimensions"]["plugin_injected"]["tokens"], 0
                 )
                 self.assertEqual(len(summary["models"]), 1)
                 self.assertAlmostEqual(summary["models"][0]["cache_hit_rate"], 66.67, places=2)
                 self.assertEqual(len(summary["sessions"]), 1)
+
+                plugins_agg = aggregate_plugins(remaining, pricing_cfg)
+                self.assertEqual(plugins_agg["summary"]["active_plugins_count"], 1)
+                self.assertEqual(plugins_agg["plugins"][0]["name"], "astrbot_plugin_mem")
+                self.assertEqual(plugins_agg["plugins"][0]["calls"], 1)
+                self.assertGreater(plugins_agg["plugins"][0]["cost_usd"], 0.0)
+                self.assertEqual(len(plugins_agg["trend"]), 1)
+                self.assertGreater(plugins_agg["trend"][0]["total_plugin_cost_usd"], 0.0)
+                self.assertAlmostEqual(
+                    plugins_agg["trend"][0]["selected_plugin_cost_usd"],
+                    plugins_agg["trend"][0]["total_plugin_cost_usd"],
+                    places=6,
+                )
+                self.assertEqual(plugins_agg["records"]["total"], 1)
+                self.assertEqual(plugins_agg["records"]["items"][0]["id"], recent_id)
             finally:
                 await store.close()
-
-    def test_dedupe_native_rows_preserves_background_and_legacy(self) -> None:
-        earliest = datetime(2026, 12, 7, 1, 0, 0, tzinfo=UTC)
-        turn_rows = [
-            {
-                "created_at": "2026-12-07T02:00:00+00:00",
-                "model": "deepseek-chat",
-                "input_other": 400,
-                "input_cached": 600,
-                "cache_creation": 0,
-                "output_total": 120,
-            }
-        ]
-        native_rows = [
-            # Matches turn_rows[0] (even with provider prefix + slight timestamp offset) -> dropped
-            {
-                "id": -1,
-                "created_at": "2026-12-07T02:00:03+00:00",
-                "model": "deepseek/deepseek-chat",
-                "input_other": 400,
-                "input_cached": 600,
-                "output_total": 120,
-                "agent_type": "astrbot",
-            },
-            # Second identical call in ProviderStat not in turn_rows -> 1:1 protection keeps it as plugin_bg
-            {
-                "id": -2,
-                "created_at": "2026-12-07T02:00:05+00:00",
-                "model": "deepseek-chat",
-                "input_other": 400,
-                "input_cached": 600,
-                "output_total": 120,
-                "agent_type": "memory_plugin",
-            },
-            # Pre-plugin historical record -> kept as legacy
-            {
-                "id": -3,
-                "created_at": "2026-12-06T20:00:00+00:00",
-                "model": "gpt-5-mini",
-                "input_other": 200,
-                "input_cached": 0,
-                "output_total": 50,
-                "agent_type": "astrbot",
-            },
-        ]
-        unmatched = dedupe_native_rows(native_rows, turn_rows, earliest_turn_at=earliest)
-        self.assertEqual(len(unmatched), 2)
-        self.assertEqual(unmatched[0]["id"], -2)
-        self.assertEqual(unmatched[0]["source_type"], "plugin_bg")
-        self.assertFalse(unmatched[0]["is_native_legacy"])
-        self.assertEqual(unmatched[1]["id"], -3)
-        self.assertEqual(unmatched[1]["source_type"], "legacy")
-        self.assertTrue(unmatched[1]["is_native_legacy"])
 
 
 if __name__ == "__main__":

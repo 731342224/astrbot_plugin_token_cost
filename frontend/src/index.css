@@ -3,33 +3,35 @@
 @tailwind utilities;
 
 :root {
-  --bg-canvas: #fafafb;
+  --bg-canvas: #f8fafc;
   --bg-surface: #ffffff;
-  --bg-subtle: #f4f4f6;
-  --bg-hover: #f0f1f4;
-  --border-hairline: #e5e7eb;
-  --border-strong: #d4d4d8;
+  --bg-subtle: #f1f5f9;
+  --bg-hover: #e9eef5;
+  --border-hairline: #e2e8f0;
+  --border-strong: #cbd5e1;
   --text-primary: #0f172a;
   --text-secondary: #475569;
   --text-muted: #64748b;
   --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, 0.08);
-  --chart-grid: rgba(148, 163, 184, 0.16);
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --chart-grid: rgba(148, 163, 184, 0.18);
+  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.02);
 }
 
 .dark {
   --bg-canvas: #09090b;
-  --bg-surface: #111114;
-  --bg-subtle: #18181b;
-  --bg-hover: #1f1f24;
-  --border-hairline: #232329;
-  --border-strong: #32323b;
+  --bg-surface: #111115;
+  --bg-subtle: #18181d;
+  --bg-hover: #222229;
+  --border-hairline: #26262e;
+  --border-strong: #363642;
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
   --text-muted: #71717a;
   --accent: #3b82f6;
   --accent-soft: rgba(59, 130, 246, 0.14);
   --chart-grid: rgba(113, 113, 122, 0.18);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 6px 16px rgba(0, 0, 0, 0.18);
 }
 
 html,
@@ -39,6 +41,7 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .tabular-nums {
@@ -48,7 +51,8 @@ body {
 .card-surface {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-hairline);
-  border-radius: 12px;
+  border-radius: 14px;
+  box-shadow: var(--card-shadow);
 }
 
 .subtle-surface {
@@ -56,7 +60,23 @@ body {
   border: 1px solid var(--border-hairline);
 }
 
-/* Crisp custom scrollbars */
+/* Eliminate ugly focus rectangle when clicking/tapping Recharts SVG sectors */
+.recharts-wrapper,
+.recharts-wrapper *,
+.recharts-surface,
+.recharts-sector,
+.recharts-pie-sector,
+svg:focus,
+svg *:focus {
+  outline: none !important;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.recharts-sector {
+  cursor: pointer;
+}
+
+/* Subtle custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -67,4 +87,11 @@ body {
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: 9999px;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

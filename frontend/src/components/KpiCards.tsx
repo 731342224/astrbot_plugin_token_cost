@@ -62,7 +62,9 @@ export function KpiCards({
       <div className="card-surface p-4">
         <div className="flex items-center justify-between">
           <span className="text-xs font-medium text-[var(--text-muted)]">周期总花费</span>
-          <Coins className="h-4 w-4 text-blue-500" />
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400">
+            <Coins className="h-4 w-4" />
+          </span>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-2">
           <span className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
@@ -84,7 +86,9 @@ export function KpiCards({
       <div className="card-surface p-4">
         <div className="flex items-center justify-between">
           <span className="text-xs font-medium text-[var(--text-muted)]">Token 总消耗</span>
-          <Cpu className="h-4 w-4 text-violet-500" />
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-500/10 text-violet-600 dark:text-violet-400">
+            <Cpu className="h-4 w-4" />
+          </span>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-2">
           <span className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
@@ -103,7 +107,9 @@ export function KpiCards({
       <div className="card-surface p-4">
         <div className="flex items-center justify-between">
           <span className="text-xs font-medium text-[var(--text-muted)]">总缓存命中率</span>
-          <Sparkles className="h-4 w-4 text-emerald-500" />
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+            <Sparkles className="h-4 w-4" />
+          </span>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-2">
           <span className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
@@ -134,8 +140,10 @@ export function KpiCards({
       {/* Calls */}
       <div className="card-surface p-4">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-medium text-[var(--text-muted)]">LLM 调用次数</span>
-          <Activity className="h-4 w-4 text-amber-500" />
+          <span className="text-xs font-medium text-[var(--text-muted)]">对话调用次数</span>
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
+            <Activity className="h-4 w-4" />
+          </span>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-2">
           <span className="text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
@@ -146,7 +154,7 @@ export function KpiCards({
         <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums">
           {kpis.output_reasoning > 0
             ? `含深度思考 ${formatTokens(kpis.output_reasoning)} tokens`
-            : "含全部完整记录与历史调用"}
+            : "仅统计真实对话链路调用"}
         </div>
       </div>
     </div>

@@ -2,26 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import inspect
 import io
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from .attribution import ALL_DIMENSIONS
 from .pricing import load_pricing_config, save_pricing_config
 from .store import (
     TurnStore,
+    aggregate_plugins,
     aggregate_summary,
     compute_time_windows,
     enrich_turn_row,
-    fetch_native_row_by_id,
-    fetch_unmatched_native_rows,
     resolve_timezone,
 )
 
 PLUGIN_NAME = "astrbot_plugin_token_cost"
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "2.1.0"
+
+
+def _csv_safe(value: Any) -> str:
+    """Escape leading spreadsheet formula triggers (=, +, -, @, tab) in CSV text cells."""
+    s = str(value or "").replace("\r", " ").replace("\n", " ")
+    if s.lstrip().startswith(("=", "+", "-", "@", "\t")):
+        return "'" + s
+    return s
 
 
 def _collect_configured_models(context: Any) -> list[dict[str, str]]:
@@ -162,6 +170,7 @@ class TokenCostWebApi:
         prefix = f"/{PLUGIN_NAME}"
         routes = [
             (f"{prefix}/summary", self.api_summary, ["GET"], "Token cost summary and breakdown"),
+            (f"{prefix}/plugins", self.api_plugins, ["GET"], "Plugin injection cost breakdown and per-turn details"),
             (f"{prefix}/records", self.api_records, ["GET"], "Paginated conversation cost records"),
             (
                 f"{prefix}/records/export",
@@ -181,7 +190,7 @@ class TokenCostWebApi:
                 ["GET"],
                 "Single conversation turn breakdown detail",
             ),
-            (f"{prefix}/pricing", self.api_pricing, ["GET", "POST"], "Get or update model pricing"),
+            (f"{prefix}/pricing", self.api_pricing, ["GET", "POST"], "Get or update model pricing and settings"),
         ]
         for route, handler, methods, desc in routes:
             reg(route, handler, methods, desc)
@@ -196,50 +205,13 @@ class TokenCostWebApi:
         query: str | None = None,
     ) -> list[dict[str, Any]]:
         store: TurnStore = self.plugin.store
-        rows = await store.fetch_rows(
+        return await store.fetch_rows(
             start_utc=start_utc,
             end_utc=end_utc,
             model=model,
             umo=umo,
             query=query,
         )
-        earliest = await store.get_earliest_timestamp()
-        margin_start = (start_utc - timedelta(seconds=20)) if start_utc is not None else None
-        margin_end = (end_utc + timedelta(seconds=20)) if end_utc is not None else None
-        dedupe_turns = (
-            await store.fetch_rows(start_utc=margin_start, end_utc=margin_end)
-            if (model or umo or query or start_utc is not None or end_utc is not None)
-            else rows
-        )
-        native_rows = await fetch_unmatched_native_rows(
-            self.plugin.context,
-            dedupe_turns,
-            start_utc=start_utc,
-            end_utc=end_utc,
-            earliest_turn_at=earliest,
-        )
-        if native_rows:
-            filtered_native: list[dict[str, Any]] = []
-            q_lower = (query or "").strip().lower()
-            for r in native_rows:
-                if model and r.get("model") != model:
-                    continue
-                if umo and r.get("umo") != umo:
-                    continue
-                if q_lower:
-                    hay = " ".join(
-                        [
-                            str(r.get("model") or ""),
-                            str(r.get("umo") or ""),
-                            str(r.get("session_label") or ""),
-                        ]
-                    ).lower()
-                    if q_lower not in hay:
-                        continue
-                filtered_native.append(r)
-            rows = rows + filtered_native
-            rows.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
-        return rows
 
     async def api_summary(self, **kwargs: Any) -> dict[str, Any]:
         """GET /summary?range=today|7d|30d|month|all"""
@@ -271,6 +243,8 @@ class TokenCostWebApi:
             agg["currency"] = pricing_cfg["currency"]
             agg["usd_to_cny"] = pricing_cfg["usd_to_cny"]
             agg["retain_days"] = int(pricing_cfg.get("retain_days", 60))
+            agg["record_prompt_preview"] = bool(pricing_cfg.get("record_prompt_preview", True))
+            agg["allocation_mode"] = str(pricing_cfg.get("allocation_mode") or "prefix_cache")
             agg["stored_records_count"] = await self.plugin.store.count_records()
             agg["plugin_version"] = PLUGIN_VERSION
             agg["timezone"] = str(tz)
@@ -278,6 +252,44 @@ class TokenCostWebApi:
             return _ok(agg)
         except Exception as e:
             return _err(f"加载总览数据失败: {e}")
+
+    async def api_plugins(self, **kwargs: Any) -> dict[str, Any]:
+        """GET /plugins?range=...&plugin=...&page=1&page_size=20"""
+        try:
+            req = _get_request()
+            range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
+            if range_key not in ("today", "7d", "30d", "month", "all"):
+                range_key = "7d"
+            plugin_name = str(_get_query_param(req, "plugin", "") or "").strip() or None
+            try:
+                page = max(1, int(_get_query_param(req, "page", 1)))
+            except (TypeError, ValueError):
+                page = 1
+            try:
+                page_size = min(100, max(5, int(_get_query_param(req, "page_size", 20))))
+            except (TypeError, ValueError):
+                page_size = 20
+
+            tz = resolve_timezone(self.plugin.context)
+            start_utc, end_utc, _, _, bucket_mode = compute_time_windows(range_key, tz=tz)
+            rows = await self._combined_rows(start_utc, end_utc)
+            pricing_cfg = self.plugin.get_pricing_config()
+            data = aggregate_plugins(
+                rows,
+                pricing_cfg,
+                bucket_mode=bucket_mode,
+                tz=tz,
+                plugin_name=plugin_name,
+                page=page,
+                page_size=page_size,
+            )
+            data["range"] = range_key
+            data["currency"] = pricing_cfg["currency"]
+            data["usd_to_cny"] = pricing_cfg["usd_to_cny"]
+            data["allocation_mode"] = str(pricing_cfg.get("allocation_mode") or "prefix_cache")
+            return _ok(data)
+        except Exception as e:
+            return _err(f"加载插件花费统计失败: {e}")
 
     async def api_records(self, **kwargs: Any) -> dict[str, Any]:
         """GET /records?range=...&model=...&umo=...&q=...&page=1&page_size=25"""
@@ -420,7 +432,6 @@ class TokenCostWebApi:
                     "时间",
                     "会话",
                     "模型",
-                    "来源",
                     "总Token",
                     "输入(未命中)",
                     "缓存命中",
@@ -428,6 +439,8 @@ class TokenCostWebApi:
                     "总输出",
                     "深度思考",
                     "缓存命中率(%)",
+                    "知识库检索Token",
+                    f"知识库检索花费({target_currency})",
                     "插件注入Token",
                     f"插件注入花费({target_currency})",
                     f"总花费({target_currency})",
@@ -444,22 +457,17 @@ class TokenCostWebApi:
                     if dt is not None
                     else str(en.get("created_at") or "")
                 )
-                src = str(en.get("source_type") or "")
-                src_label = (
-                    "插件主链路"
-                    if src == "main_chat"
-                    else ("插件后台调用" if src == "plugin_bg" else "原生历史")
-                )
                 mp = en.get("matched_period")
                 period_name = mp.get("name", "") if isinstance(mp, dict) else ""
-                plug_dim = (en.get("breakdown") or {}).get("plugin_injected") or {}
+                bd = en.get("breakdown") or {}
+                kb_dim = bd.get("knowledge_base") or {}
+                plug_dim = bd.get("plugin_injected") or {}
                 writer.writerow(
                     [
                         en.get("id"),
                         time_str,
-                        en.get("session_label") or en.get("umo") or "",
-                        en.get("model") or "",
-                        src_label,
+                        _csv_safe(en.get("session_label") or en.get("umo") or ""),
+                        _csv_safe(en.get("model") or ""),
                         int(en.get("total_tokens") or 0),
                         int(en.get("input_other") or 0),
                         int(en.get("input_cached") or 0),
@@ -467,12 +475,14 @@ class TokenCostWebApi:
                         int(en.get("output_total") or 0),
                         int(en.get("output_reasoning") or 0),
                         f"{float(en.get('cache_hit_rate') or 0.0):.2f}",
+                        int(kb_dim.get("tokens") or 0),
+                        _fmt_cost(kb_dim.get("cost_usd")),
                         int(plug_dim.get("tokens") or 0),
                         _fmt_cost(plug_dim.get("cost_usd")),
                         _fmt_cost(en.get("cost_usd")) if en.get("priced") else "",
                         _fmt_cost(en.get("cache_savings_usd")) if en.get("priced") else "",
-                        period_name,
-                        str(en.get("prompt_preview") or "").replace("\r", " ").replace("\n", " "),
+                        _csv_safe(period_name),
+                        _csv_safe(en.get("prompt_preview") or ""),
                     ]
                 )
 
@@ -507,20 +517,7 @@ class TokenCostWebApi:
             except (TypeError, ValueError):
                 return _err("无效的记录 ID")
 
-            row: dict[str, Any] | None = None
-            if rid > 0:
-                row = await self.plugin.store.fetch_record_by_id(rid)
-            else:
-                row = await fetch_native_row_by_id(self.plugin.context, rid)
-                if row is not None:
-                    earliest = await self.plugin.store.get_earliest_timestamp()
-                    from .store import parse_iso_utc
-
-                    dt_row = parse_iso_utc(row.get("created_at"))
-                    if earliest is not None and dt_row is not None and dt_row < earliest:
-                        row["source_type"] = "legacy"
-                        row["is_native_legacy"] = True
-
+            row = await self.plugin.store.fetch_record_by_id(rid) if rid > 0 else None
             if row is None:
                 return _err("未找到该对话记录")
 
@@ -547,26 +544,28 @@ class TokenCostWebApi:
                     "currency": body.get("currency", current["currency"]),
                     "usd_to_cny": body.get("usd_to_cny", current["usd_to_cny"]),
                     "retain_days": body.get("retain_days", current.get("retain_days", 60)),
+                    "record_prompt_preview": body.get(
+                        "record_prompt_preview", current.get("record_prompt_preview", True)
+                    ),
+                    "allocation_mode": body.get(
+                        "allocation_mode", current.get("allocation_mode", "prefix_cache")
+                    ),
                     "custom_pricing": body.get("custom_pricing", current["custom_pricing"]),
                 }
-                saved = save_pricing_config(self.plugin.data_dir, merged)
+                saved = await asyncio.to_thread(save_pricing_config, self.plugin.data_dir, merged)
                 self.plugin.pricing_cfg = saved
                 retain = int(saved.get("retain_days", 0))
                 if retain > 0:
                     await self.plugin.store.prune_older_than(retain)
                 return _ok(saved)
 
-            pricing_cfg = load_pricing_config(
-                self.plugin.data_dir, getattr(self.plugin, "config", None)
+            pricing_cfg = await asyncio.to_thread(
+                load_pricing_config,
+                self.plugin.data_dir,
+                getattr(self.plugin, "config", None),
             )
             self.plugin.pricing_cfg = pricing_cfg
             observed = await self.plugin.store.list_observed_models()
-            native_rows = await fetch_unmatched_native_rows(
-                self.plugin.context, [], start_utc=None, end_utc=None, earliest_turn_at=None
-            )
-            observed_set = set(observed) | {
-                str(r.get("model") or "") for r in native_rows if r.get("model")
-            }
             configured_models = _collect_configured_models(self.plugin.context)
             stored_count = await self.plugin.store.count_records()
             return _ok(
@@ -574,10 +573,12 @@ class TokenCostWebApi:
                     "currency": pricing_cfg["currency"],
                     "usd_to_cny": pricing_cfg["usd_to_cny"],
                     "retain_days": int(pricing_cfg.get("retain_days", 60)),
+                    "record_prompt_preview": bool(pricing_cfg.get("record_prompt_preview", True)),
+                    "allocation_mode": str(pricing_cfg.get("allocation_mode") or "prefix_cache"),
                     "stored_records_count": stored_count,
                     "custom_pricing": pricing_cfg["custom_pricing"],
                     "configured_models": configured_models,
-                    "observed_models": sorted(observed_set),
+                    "observed_models": sorted(set(observed)),
                 }
             )
         except Exception as e:
