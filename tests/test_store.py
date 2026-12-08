@@ -106,11 +106,37 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                         }
                     },
                 }
-                self.assertEqual(await store.count_records(), 1)
-                summary = aggregate_summary(remaining, [], pricing_cfg)
-                self.assertEqual(summary["kpis"]["calls"], 1)
-                self.assertEqual(summary["kpis"]["total_tokens"], 3400)
-                self.assertAlmostEqual(summary["kpis"]["cache_hit_rate"], 66.67, places=2)
+                await store.insert_turn(
+                    {
+                        "created_at": now.isoformat(),
+                        "umo": "",
+                        "session_label": "后台任务 / 插件调用",
+                        "model": "deepseek-chat",
+                        "prompt_preview": "[记忆提炼] 总结",
+                        "input_other": 300,
+                        "input_cached": 200,
+                        "output_total": 800,
+                        "output_reasoning": 200,
+                        "est": {},
+                        "has_attribution": False,
+                        "source_type": "background",
+                    }
+                )
+
+                self.assertEqual(await store.count_records(), 2)
+                self.assertEqual(await store.count_records(include_background=False), 1)
+                self.assertEqual(await store.count_background_records(), 1)
+
+                chat_only = await store.fetch_rows(include_background=False)
+                self.assertEqual(len(chat_only), 1)
+                with_bg = await store.fetch_rows(include_background=True)
+                self.assertEqual(len(with_bg), 2)
+
+                summary = aggregate_summary(with_bg, [], pricing_cfg)
+                self.assertEqual(summary["kpis"]["calls"], 2)
+                self.assertEqual(summary["kpis"]["background_calls"], 1)
+                self.assertEqual(summary["kpis"]["total_tokens"], 3400 + 1300)
+                self.assertEqual(summary["global_breakdown"]["attributed_calls"], 1)
                 self.assertGreater(summary["kpis"]["cost_usd"], 0.0)
                 self.assertGreater(
                     summary["global_breakdown"]["dimensions"]["knowledge_base"]["tokens"], 0
@@ -118,11 +144,10 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(
                     summary["global_breakdown"]["dimensions"]["plugin_injected"]["tokens"], 0
                 )
-                self.assertEqual(len(summary["models"]), 1)
-                self.assertAlmostEqual(summary["models"][0]["cache_hit_rate"], 66.67, places=2)
-                self.assertEqual(len(summary["sessions"]), 1)
+                self.assertEqual(len(summary["models"]), 2)
+                self.assertEqual(len(summary["sessions"]), 2)
 
-                plugins_agg = aggregate_plugins(remaining, pricing_cfg)
+                plugins_agg = aggregate_plugins(chat_only, pricing_cfg)
                 self.assertEqual(plugins_agg["summary"]["active_plugins_count"], 1)
                 self.assertEqual(plugins_agg["plugins"][0]["name"], "astrbot_plugin_mem")
                 self.assertEqual(plugins_agg["plugins"][0]["calls"], 1)
@@ -136,6 +161,46 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(plugins_agg["records"]["total"], 1)
                 self.assertEqual(plugins_agg["records"]["items"][0]["id"], recent_id)
+            finally:
+                await store.close()
+
+    async def test_legacy_db_schema_migration_adds_source_type(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_file))
+            conn.executescript(
+                """
+                CREATE TABLE turn_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    umo TEXT NOT NULL DEFAULT '',
+                    session_label TEXT NOT NULL DEFAULT '',
+                    provider_id TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    prompt_preview TEXT NOT NULL DEFAULT '',
+                    input_other INTEGER NOT NULL DEFAULT 0,
+                    input_cached INTEGER NOT NULL DEFAULT 0,
+                    cache_creation INTEGER NOT NULL DEFAULT 0,
+                    output_total INTEGER NOT NULL DEFAULT 0,
+                    output_reasoning INTEGER NOT NULL DEFAULT 0,
+                    est_json TEXT NOT NULL DEFAULT '{}',
+                    has_attribution INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO turn_records (created_at, model, input_other, output_total)
+                VALUES ('2026-12-07T00:00:00+00:00', 'deepseek-chat', 100, 20);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = TurnStore(db_file)
+            await store.init()
+            try:
+                rows = await store.fetch_rows()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source_type"], "chat")
             finally:
                 await store.close()
 

@@ -211,6 +211,7 @@ class PricingTests(unittest.TestCase):
                     "retain_days": 0,
                     "record_prompt_preview": False,
                     "allocation_mode": "proportional",
+                    "include_background": True,
                     "custom_pricing": {
                         "My-Model": {
                             "input": 1.5,
@@ -236,11 +237,13 @@ class PricingTests(unittest.TestCase):
             self.assertEqual(saved["retain_days"], 0)
             self.assertFalse(saved["record_prompt_preview"])
             self.assertEqual(saved["allocation_mode"], "proportional")
+            self.assertTrue(saved["include_background"])
             loaded = load_pricing_config(tmp)
             self.assertEqual(loaded["usd_to_cny"], 7.15)
             self.assertEqual(loaded["retain_days"], 0)
             self.assertFalse(loaded["record_prompt_preview"])
             self.assertEqual(loaded["allocation_mode"], "proportional")
+            self.assertTrue(loaded["include_background"])
             self.assertIn("my-model", loaded["custom_pricing"])
             self.assertEqual(len(loaded["custom_pricing"]["my-model"]["periods"]), 1)
             self.assertEqual(loaded["custom_pricing"]["my-model"]["periods"][0]["multiplier"], 0.0)

@@ -264,6 +264,20 @@ export function RecordsView({
                       <span className="inline-block rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
                         {row.model}
                       </span>
+                      {row.source_type === "chat_tool" && (
+                        <div className="mt-1">
+                          <span className="inline-block rounded bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-600 dark:text-teal-400">
+                            工具轮次
+                          </span>
+                        </div>
+                      )}
+                      {row.source_type === "background" && (
+                        <div className="mt-1">
+                          <span className="inline-block rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
+                            后台调用
+                          </span>
+                        </div>
+                      )}
                       {row.matched_period && (
                         <div className="mt-1">
                           <span className="inline-block rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
@@ -385,6 +399,16 @@ export function RecordsView({
                       <span className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                         {row.model}
                       </span>
+                      {row.source_type === "chat_tool" && (
+                        <span className="rounded bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-600 dark:text-teal-400">
+                          工具轮次
+                        </span>
+                      )}
+                      {row.source_type === "background" && (
+                        <span className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
+                          后台调用
+                        </span>
+                      )}
                       {row.matched_period && (
                         <span className="rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
                           {row.matched_period.name}

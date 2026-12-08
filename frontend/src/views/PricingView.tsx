@@ -16,6 +16,7 @@ interface PricingViewProps {
     retain_days: number;
     record_prompt_preview: boolean;
     allocation_mode: AllocationMode;
+    include_background: boolean;
     custom_pricing: Record<string, PriceRule>;
   }) => Promise<void>;
 }
@@ -119,6 +120,7 @@ export function PricingView({ data, onSave }: PricingViewProps) {
   const [retainStr, setRetainStr] = useState("60");
   const [recordPreview, setRecordPreview] = useState(true);
   const [allocationMode, setAllocationMode] = useState<AllocationMode>("prefix_cache");
+  const [includeBg, setIncludeBg] = useState(false);
   const [draftMap, setDraftMap] = useState<Record<string, DraftRule>>({});
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -134,6 +136,7 @@ export function PricingView({ data, onSave }: PricingViewProps) {
     setRetainStr(String(data.retain_days ?? 60));
     setRecordPreview(data.record_prompt_preview ?? true);
     setAllocationMode(data.allocation_mode ?? "prefix_cache");
+    setIncludeBg(data.include_background ?? false);
     const nextDrafts: Record<string, DraftRule> = {};
     for (const [k, rule] of Object.entries(data.custom_pricing || {})) {
       nextDrafts[k] = toDraftRule(rule, data.currency);
@@ -387,6 +390,7 @@ export function PricingView({ data, onSave }: PricingViewProps) {
         retain_days: Number.isFinite(parsedRetain) ? parsedRetain : 60,
         record_prompt_preview: recordPreview,
         allocation_mode: allocationMode,
+        include_background: includeBg,
         custom_pricing: customPricing,
       });
       setIsDirty(false);
@@ -789,6 +793,37 @@ export function PricingView({ data, onSave }: PricingViewProps) {
               按 Token 比例均摊
             </button>
           </div>
+        </div>
+
+        {/* Default Include Background Toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-3.5 py-2.5">
+          <div>
+            <div className="text-xs font-medium text-[var(--text-primary)]">
+              默认是否统计「后台调用」（已存 {data?.background_records_count ?? 0} 条）
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              后台调用指主动唤醒、记忆整理等插件不经聊天流程直接调模型的消耗；也可随时通过顶部「含后台」开关临时切换对账
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setIncludeBg((v) => !v);
+              setIsDirty(true);
+            }}
+            className={`inline-flex h-8 shrink-0 items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors ${
+              includeBg
+                ? "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+            }`}
+          >
+            <span
+              className={`h-2 w-2 rounded-full ${
+                includeBg ? "bg-violet-500" : "bg-zinc-400"
+              }`}
+            />
+            {includeBg ? "默认包含后台调用" : "默认仅看聊天对话"}
+          </button>
         </div>
       </div>
 

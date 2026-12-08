@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import UTC, datetime
 import functools
 import inspect
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from astrbot.api import logger
@@ -16,6 +18,7 @@ from astrbot.api.star import Context, Star, StarTools
 
 from .attribution import (
     compute_attribution_delta,
+    estimate_str_tokens,
     extract_response_usage,
     snapshot_request,
 )
@@ -28,6 +31,13 @@ from .store import (
     resolve_timezone,
 )
 from .web_api import TokenCostWebApi
+
+_ACTIVE_CHAT_CTX: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_token_cost_active_chat", default=None
+)
+_IN_PROVIDER_CALL: ContextVar[bool] = ContextVar(
+    "_token_cost_in_provider_call", default=False
+)
 
 
 class Main(Star):
@@ -43,6 +53,7 @@ class Main(Star):
         self.web_api = TokenCostWebApi(self)
         self._pending_snapshots: dict[int, dict[str, int]] = {}
         self._wrapped_handlers: list[tuple[Any, Any]] = []
+        self._wrapped_providers: list[tuple[Any, str, Any]] = []
         self._last_prune_ts: float = 0.0
 
     def _resolve_data_dir(self) -> Path:
@@ -302,21 +313,287 @@ class Main(Star):
             logger.warning("[token_cost] 注册 Web API 路由失败: %s", e)
 
         self._ensure_plugin_hooks_wrapped()
+        self._ensure_providers_wrapped()
 
     async def terminate(self) -> None:
-        """Cleanly unwrap hooks and close SQLite resources on plugin unload."""
+        """Cleanly unwrap hooks/providers and close SQLite resources on plugin unload."""
         self._unwrap_plugin_hooks()
+        self._unwrap_providers()
         self._pending_snapshots.clear()
         try:
             await self.store.close()
         except Exception as e:
             logger.warning("[token_cost] 关闭存储连接失败: %s", e)
 
+    def _ensure_providers_wrapped(self) -> None:
+        """Non-invasively wrap Provider.text_chat and text_chat_stream to capture all real LLM HTTP calls."""
+        providers: list[Any] = []
+        try:
+            if hasattr(self.context, "get_all_providers"):
+                providers.extend(self.context.get_all_providers() or [])
+        except Exception:
+            pass
+        try:
+            if hasattr(self.context, "get_using_provider"):
+                p = self.context.get_using_provider()
+                if p is not None:
+                    providers.append(p)
+        except Exception:
+            pass
+
+        seen_ids: set[int] = set()
+        for prov in providers:
+            if prov is None or id(prov) in seen_ids:
+                continue
+            seen_ids.add(id(prov))
+            for method_name in ("text_chat", "text_chat_stream"):
+                try:
+                    orig = getattr(prov, method_name, None)
+                    if orig is None or not callable(orig):
+                        continue
+                    if getattr(orig, "_token_cost_prov_wrapped", False):
+                        continue
+
+                    plugin_self = self
+                    if method_name == "text_chat_stream" or inspect.isasyncgenfunction(orig):
+
+                        @functools.wraps(orig)
+                        async def _wrapped_stream(
+                            *args: Any,
+                            _orig: Any = orig,
+                            _prov: Any = prov,
+                            _pself: Any = plugin_self,
+                            **kwargs: Any,
+                        ):
+                            if _IN_PROVIDER_CALL.get():
+                                stream = _orig(*args, **kwargs)
+                                if inspect.isawaitable(stream):
+                                    stream = await stream
+                                async for chunk in stream:
+                                    yield chunk
+                                return
+
+                            tok = _IN_PROVIDER_CALL.set(True)
+                            last_usage_resp: Any = None
+                            try:
+                                stream = _orig(*args, **kwargs)
+                                if inspect.isawaitable(stream):
+                                    stream = await stream
+                                async for chunk in stream:
+                                    try:
+                                        u = extract_response_usage(chunk)
+                                        if (
+                                            u["input_other"]
+                                            + u["input_cached"]
+                                            + u["cache_creation"]
+                                            + u["output_total"]
+                                        ) > 0:
+                                            last_usage_resp = chunk
+                                    except Exception:
+                                        pass
+                                    yield chunk
+                            finally:
+                                _IN_PROVIDER_CALL.reset(tok)
+                                if last_usage_resp is not None:
+                                    try:
+                                        await _pself._record_provider_response(
+                                            _prov, last_usage_resp, args, kwargs
+                                        )
+                                    except Exception as rec_err:
+                                        logger.debug(
+                                            "[token_cost] stream 记录异常: %s", rec_err
+                                        )
+
+                        wrapped_fn: Any = _wrapped_stream
+                    else:
+
+                        @functools.wraps(orig)
+                        async def _wrapped_chat(
+                            *args: Any,
+                            _orig: Any = orig,
+                            _prov: Any = prov,
+                            _pself: Any = plugin_self,
+                            **kwargs: Any,
+                        ) -> Any:
+                            if _IN_PROVIDER_CALL.get():
+                                res = _orig(*args, **kwargs)
+                                return await res if inspect.isawaitable(res) else res
+
+                            tok = _IN_PROVIDER_CALL.set(True)
+                            try:
+                                res = _orig(*args, **kwargs)
+                                resp = await res if inspect.isawaitable(res) else res
+                            finally:
+                                _IN_PROVIDER_CALL.reset(tok)
+
+                            if resp is not None:
+                                try:
+                                    await _pself._record_provider_response(prov=_prov, resp=resp, args=args, kwargs=kwargs)
+                                except Exception as rec_err:
+                                    logger.debug("[token_cost] text_chat 记录异常: %s", rec_err)
+                            return resp
+
+                        wrapped_fn = _wrapped_chat
+
+                    wrapped_fn._token_cost_prov_wrapped = True  # type: ignore[attr-defined]
+                    wrapped_fn._token_cost_prov_orig = orig  # type: ignore[attr-defined]
+                    setattr(prov, method_name, wrapped_fn)
+                    self._wrapped_providers.append((prov, method_name, orig))
+                except Exception:
+                    continue
+
+    def _unwrap_providers(self) -> None:
+        """Restore all wrapped Provider methods on plugin unload."""
+        for prov, method_name, orig in self._wrapped_providers:
+            try:
+                cur = getattr(prov, method_name, None)
+                if getattr(cur, "_token_cost_prov_wrapped", False):
+                    setattr(prov, method_name, orig)
+            except Exception:
+                pass
+        self._wrapped_providers.clear()
+
+    @staticmethod
+    def _build_step_est(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Build 10-dim attribution estimates from Provider.text_chat(_stream) arguments for follow-up tool steps."""
+        prompt = kwargs.get("prompt")
+        if prompt is None and args:
+            prompt = args[0] if isinstance(args[0], str) else ""
+        contexts = kwargs.get("contexts") or []
+        req_proxy = SimpleNamespace(
+            prompt=prompt or "",
+            image_urls=kwargs.get("image_urls") or [],
+            audio_urls=kwargs.get("audio_urls") or [],
+            system_prompt=kwargs.get("system_prompt") or "",
+            contexts=contexts,
+            func_tool=kwargs.get("func_tool"),
+            extra_user_content_parts=[],
+        )
+        snap = snapshot_request(req_proxy)
+        tcr = kwargs.get("tool_calls_result")
+        if tcr:
+            try:
+                tcr_list = tcr if isinstance(tcr, list) else [tcr]
+                extra_tool_tok = 0
+                for item in tcr_list:
+                    extra_tool_tok += estimate_str_tokens(str(item)[:8000], structured=True)
+                snap["history_tool"] = snap.get("history_tool", 0) + extra_tool_tok
+            except Exception:
+                pass
+        return compute_attribution_delta(snap, snap)
+
+    async def _record_provider_response(
+        self,
+        prov: Any,
+        resp: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        """Record a completed provider response (active chat turn/tool-loop step OR standalone background call)."""
+        if resp is None or getattr(resp, "_token_cost_recorded", False):
+            return
+        usage = extract_response_usage(resp)
+        if (
+            usage["input_other"]
+            + usage["input_cached"]
+            + usage["cache_creation"]
+            + usage["output_total"]
+        ) <= 0:
+            return
+        try:
+            resp._token_cost_recorded = True
+        except Exception:
+            pass
+
+        prov_id = ""
+        prov_model = ""
+        try:
+            meta_fn = getattr(prov, "meta", None)
+            p_meta = meta_fn() if callable(meta_fn) else None
+            prov_id = str(getattr(p_meta, "id", "") or "")
+            get_m = getattr(prov, "get_model", None)
+            prov_model = str((get_m() if callable(get_m) else "") or getattr(p_meta, "model", "") or "")
+        except Exception:
+            pass
+
+        chat_ctx = _ACTIVE_CHAT_CTX.get()
+        is_active_chat = (
+            isinstance(chat_ctx, dict)
+            and (time.monotonic() - float(chat_ctx.get("created_mono", 0))) < 300.0
+        )
+
+        if is_active_chat:
+            chat_ctx["step"] = int(chat_ctx.get("step", 0)) + 1
+            chat_ctx["recorded_by_provider"] = True
+            step_num = chat_ctx["step"]
+            c_meta = chat_ctx.get("meta") or {}
+            has_tool_call = bool(
+                getattr(resp, "tools_call_name", None) or getattr(resp, "tools_call_args", None)
+            )
+            source_type = "chat_tool" if has_tool_call else "chat"
+            est = (
+                chat_ctx.get("est")
+                if step_num == 1 and isinstance(chat_ctx.get("est"), dict)
+                else self._build_step_est(args, kwargs)
+            )
+            umo = str(c_meta.get("umo") or kwargs.get("session_id") or "")
+            session_label = str(c_meta.get("session_label") or format_session_label(umo))
+            provider_id = prov_id or str(c_meta.get("provider_id") or "")
+            model = str(usage.get("model") or kwargs.get("model") or c_meta.get("model") or prov_model or "").strip()
+            prompt_preview = str(c_meta.get("prompt_preview") or "")
+            if step_num > 1 and has_tool_call:
+                tools_called = getattr(resp, "tools_call_name", None)
+                if isinstance(tools_called, list) and tools_called:
+                    t_names = ", ".join(str(x) for x in tools_called[:3])
+                    prompt_preview = f"[工具调用: {t_names}] {prompt_preview}".strip()
+        else:
+            source_type = "background"
+            est = {}
+            umo = str(kwargs.get("session_id") or "")
+            session_label = format_session_label(umo) if umo else "后台任务 / 插件调用"
+            provider_id = prov_id
+            model = str(usage.get("model") or kwargs.get("model") or prov_model or "").strip()
+            prompt_preview = ""
+            raw_prompt = kwargs.get("prompt")
+            if raw_prompt is None and args and isinstance(args[0], str):
+                raw_prompt = args[0]
+            if self._record_prompt_preview() and raw_prompt:
+                single_line = " ".join(str(raw_prompt).strip().split())
+                prompt_preview = single_line[:40] + ("…" if len(single_line) > 40 else "")
+
+        has_attr = isinstance(est, dict) and any(
+            isinstance(v, (int, float)) and v > 0 for v in est.values()
+        )
+        record = {
+            "created_at": datetime.now(UTC).isoformat(),
+            "umo": umo,
+            "session_label": session_label,
+            "provider_id": provider_id,
+            "model": model or "unknown",
+            "prompt_preview": prompt_preview,
+            "input_other": usage["input_other"],
+            "input_cached": usage["input_cached"],
+            "cache_creation": usage["cache_creation"],
+            "output_total": usage["output_total"],
+            "output_reasoning": usage["output_reasoning"],
+            "est": est if isinstance(est, dict) else {},
+            "has_attribution": has_attr,
+            "source_type": source_type,
+        }
+        await self.store.insert_turn(record)
+        retain = self._retain_days()
+        now_mono = time.monotonic()
+        if retain > 0 and (now_mono - self._last_prune_ts) >= 86400:
+            self._last_prune_ts = now_mono
+            await self.store.prune_older_than(retain)
+
     @filter.on_llm_request(priority=100000)
     async def on_llm_request_head(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """Read-only head snapshot before other plugins mutate the request."""
         try:
             self._ensure_plugin_hooks_wrapped()
+            self._ensure_providers_wrapped()
+            _ACTIVE_CHAT_CTX.set(None)
             if event is not None:
                 event._token_cost_by_plugin = {}
                 event._token_cost_plugin_kb_extra = 0
@@ -364,23 +641,41 @@ class Main(Star):
             except Exception:
                 pass
 
-            event._token_cost_attr = est
-            event._token_cost_meta = {
-                "umo": umo,
-                "session_label": format_session_label(umo),
-                "provider_id": provider_id,
-                "model": model,
-                "prompt_preview": preview,
+            chat_ctx = {
+                "event": event,
+                "est": est,
+                "meta": {
+                    "umo": umo,
+                    "session_label": format_session_label(umo),
+                    "provider_id": provider_id,
+                    "model": model,
+                    "prompt_preview": preview,
+                },
+                "step": 0,
+                "recorded_by_provider": False,
+                "created_mono": time.monotonic(),
             }
+            _ACTIVE_CHAT_CTX.set(chat_ctx)
+            if event is not None:
+                event._token_cost_attr = est
+                event._token_cost_meta = chat_ctx["meta"]
+                event._token_cost_chat_ctx = chat_ctx
         except Exception as e:
             logger.debug("[token_cost] tail 快照异常: %s", e)
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse) -> None:
-        """Record real LLM usage and full-chain attribution after provider responds."""
+        """Fallback recorder when provider wrapper didn't intercept the response; also resets active chat ctx."""
+        chat_ctx = _ACTIVE_CHAT_CTX.get()
+        _ACTIVE_CHAT_CTX.set(None)
         if event is None or resp is None:
             return
         try:
+            ev_ctx = getattr(event, "_token_cost_chat_ctx", None) or chat_ctx
+            if getattr(resp, "_token_cost_recorded", False) or (
+                isinstance(ev_ctx, dict) and ev_ctx.get("recorded_by_provider")
+            ):
+                return
             usage = extract_response_usage(resp)
             if (
                 usage["input_other"]
@@ -450,9 +745,11 @@ class Main(Star):
             start_utc, end_utc, prev_start, prev_end, bucket_mode = compute_time_windows(
                 range_key, tz=tz
             )
-            all_rows = await self.store.fetch_rows(start_utc=start_utc, end_utc=end_utc)
-
             pricing_cfg = self.get_pricing_config()
+            include_bg = bool(pricing_cfg.get("include_background", False))
+            all_rows = await self.store.fetch_rows(
+                start_utc=start_utc, end_utc=end_utc, include_background=include_bg
+            )
             agg = aggregate_summary(all_rows, [], pricing_cfg, bucket_mode=bucket_mode, tz=tz)
             kpis = agg["kpis"]
             cur = pricing_cfg["currency"]
@@ -493,6 +790,10 @@ class Main(Star):
                 lines.append(
                     f"本会话：{sym}{sc:.4f}（{sess_agg['kpis']['calls']} 次 · {sess_agg['kpis']['total_tokens']:,} tokens）"
                 )
+            if not include_bg:
+                bg_cnt = await self.store.count_background_records()
+                if bg_cnt > 0:
+                    lines.append(f"（另有 {bg_cnt} 次后台插件调用未计入，可在面板顶部开启「含后台」对账）")
 
             yield event.plain_result("\n".join(lines))
         except Exception as e:

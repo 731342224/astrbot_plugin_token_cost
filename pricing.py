@@ -361,12 +361,17 @@ def default_pricing_config(schema_cfg: dict[str, Any] | None = None) -> dict[str
     alloc_mode = str(cfg.get("allocation_mode") or "prefix_cache").strip().lower()
     if alloc_mode not in ("prefix_cache", "proportional"):
         alloc_mode = "prefix_cache"
+    raw_bg = cfg.get("include_background", False)
+    include_background = (
+        raw_bg if isinstance(raw_bg, bool) else str(raw_bg).lower() in ("true", "1", "yes")
+    )
     return {
         "currency": cur,
         "usd_to_cny": round(rate, 4),
         "retain_days": retain_days,
         "record_prompt_preview": record_prompt_preview,
         "allocation_mode": alloc_mode,
+        "include_background": include_background,
         "custom_pricing": {},
     }
 
@@ -403,6 +408,8 @@ def load_pricing_config(
         raw_alloc = str(raw.get("allocation_mode") or "").strip().lower()
         if raw_alloc in ("prefix_cache", "proportional"):
             base["allocation_mode"] = raw_alloc
+        if "include_background" in raw and isinstance(raw["include_background"], bool):
+            base["include_background"] = raw["include_background"]
         custom_raw = raw.get("custom_pricing")
         if isinstance(custom_raw, dict):
             clean_map: dict[str, dict[str, Any]] = {}

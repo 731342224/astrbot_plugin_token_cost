@@ -107,6 +107,7 @@ const mockState: {
   retain_days: number;
   record_prompt_preview: boolean;
   allocation_mode: AllocationMode;
+  include_background: boolean;
   custom_pricing: Record<string, PriceRule>;
 } = {
   currency: "CNY",
@@ -114,6 +115,7 @@ const mockState: {
   retain_days: 60,
   record_prompt_preview: true,
   allocation_mode: "prefix_cache",
+  include_background: false,
   custom_pricing: {
     "deepseek-chat": {
       input: 2.0,
@@ -378,6 +380,57 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     },
     segments: [],
   },
+  {
+    id: 104,
+    created_at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+    umo: "",
+    session_label: "后台任务 / 插件调用",
+    provider_id: "deepseek_main",
+    model: "deepseek-chat",
+    prompt_preview: "[记忆提炼] 从最近对话总结用户偏好与关键事件",
+    input_other: 2400,
+    input_cached: 800,
+    cache_creation: 0,
+    input_total: 3200,
+    output_total: 4200,
+    output_reasoning: 1600,
+    total_tokens: 7400,
+    cache_hit_rate: 25.0,
+    cost_usd: 0.00244,
+    cache_savings_usd: 0.0002,
+    priced: true,
+    price_source: "custom",
+    matched_key: "deepseek-chat",
+    price_used: { input: 2.0, input_cached: 0.2, output: 3.0, currency: "CNY" },
+    has_attribution: false,
+    allocation_mode: "prefix_cache",
+    is_native_legacy: false,
+    source_type: "background",
+    plugin_injected_tokens: 0,
+    plugin_injected_cost_usd: null,
+    currency: "CNY",
+    usd_to_cny: 7.2,
+    breakdown: {
+      user_text: { tokens: 0, cost_usd: 0, pct: 0 },
+      user_media: { tokens: 0, cost_usd: 0, pct: 0 },
+      knowledge_base: { tokens: 0, cost_usd: 0, pct: 0 },
+      plugin_injected: { tokens: 0, cost_usd: 0, pct: 0 },
+      history_chat: { tokens: 0, cost_usd: 0, pct: 0 },
+      history_tool: { tokens: 0, cost_usd: 0, pct: 0 },
+      system_base: { tokens: 0, cost_usd: 0, pct: 0 },
+      tools_base: { tokens: 0, cost_usd: 0, pct: 0 },
+      output_reasoning: { tokens: 1600, cost_usd: 0.000667, pct: 21.62 },
+      output_reply: { tokens: 2600, cost_usd: 0.001083, pct: 35.14 },
+    },
+    plugin_injected_sub: {
+      injected_extra: { tokens: 0, cost_usd: 0, pct: 0 },
+      injected_system: { tokens: 0, cost_usd: 0, pct: 0 },
+      injected_prompt: { tokens: 0, cost_usd: 0, pct: 0 },
+      injected_history: { tokens: 0, cost_usd: 0, pct: 0 },
+      injected_tools: { tokens: 0, cost_usd: 0, pct: 0 },
+    },
+    segments: [],
+  },
 ];
 
 for (const rec of MOCK_RECORDS) {
@@ -445,8 +498,10 @@ export function createDevMockBridge(): PluginBridge {
           retain_days: mockState.retain_days,
           record_prompt_preview: mockState.record_prompt_preview,
           allocation_mode: mockState.allocation_mode,
+          include_background: String(params?.include_bg || "") === "1" || (String(params?.include_bg || "") !== "0" && mockState.include_background),
           stored_records_count: 223,
-          plugin_version: "2.1.0",
+          background_records_count: 18,
+          plugin_version: "2.2.0",
           timezone: "Asia/Shanghai",
           last_updated: new Date().toISOString(),
           kpis: {
@@ -622,7 +677,11 @@ export function createDevMockBridge(): PluginBridge {
         const modelFilter = String(params?.model || "");
         const umoFilter = String(params?.umo || "");
         const q = String(params?.q || "").toLowerCase();
+        const incBg =
+          String(params?.include_bg || "") === "1" ||
+          (String(params?.include_bg || "") !== "0" && mockState.include_background);
         const filtered = MOCK_RECORDS.filter((r) => {
+          if (!incBg && r.source_type === "background") return false;
           if (modelFilter && r.model !== modelFilter) return false;
           if (umoFilter && r.umo !== umoFilter) return false;
           if (q && !`${r.model} ${r.prompt_preview} ${r.session_label}`.toLowerCase().includes(q)) {
@@ -642,7 +701,9 @@ export function createDevMockBridge(): PluginBridge {
           currency: mockState.currency,
           usd_to_cny: mockState.usd_to_cny,
           retain_days: mockState.retain_days,
+          include_background: incBg,
           stored_records_count: 223,
+          background_records_count: 18,
         };
         return { success: true, data: resp };
       }
@@ -693,7 +754,9 @@ export function createDevMockBridge(): PluginBridge {
           retain_days: mockState.retain_days,
           record_prompt_preview: mockState.record_prompt_preview,
           allocation_mode: mockState.allocation_mode,
+          include_background: mockState.include_background,
           stored_records_count: 223,
+          background_records_count: 18,
           custom_pricing: mockState.custom_pricing,
           configured_models: [
             { model: "deepseek-chat", provider_id: "deepseek_main", supplier: "DeepSeek" },
@@ -726,6 +789,9 @@ export function createDevMockBridge(): PluginBridge {
         }
         if (b.allocation_mode === "prefix_cache" || b.allocation_mode === "proportional") {
           mockState.allocation_mode = b.allocation_mode;
+        }
+        if (typeof b.include_background === "boolean") {
+          mockState.include_background = b.include_background;
         }
         if (b.custom_pricing) mockState.custom_pricing = b.custom_pricing;
         return { success: true, data: { ...mockState } };

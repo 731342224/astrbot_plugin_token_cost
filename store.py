@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS turn_records (
     output_total INTEGER NOT NULL DEFAULT 0,
     output_reasoning INTEGER NOT NULL DEFAULT 0,
     est_json TEXT NOT NULL DEFAULT '{}',
-    has_attribution INTEGER NOT NULL DEFAULT 0
+    has_attribution INTEGER NOT NULL DEFAULT 0,
+    source_type TEXT NOT NULL DEFAULT 'chat'
 );
 CREATE INDEX IF NOT EXISTS idx_turns_created_at ON turn_records(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_turns_umo_created ON turn_records(umo, created_at DESC);
@@ -167,6 +168,12 @@ class TurnStore:
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.executescript(_SCHEMA_SQL)
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(turn_records)").fetchall()}
+            if "source_type" not in cols:
+                conn.execute("ALTER TABLE turn_records ADD COLUMN source_type TEXT NOT NULL DEFAULT 'chat'")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_turns_source_created ON turn_records(source_type, created_at DESC);"
+            )
             conn.commit()
             self._conn = conn
         return self._conn
@@ -189,6 +196,9 @@ class TurnStore:
         created = parse_iso_utc(record.get("created_at")) or datetime.now(UTC)
         est = record.get("est")
         est_json = json.dumps(est if isinstance(est, dict) else {}, ensure_ascii=False)
+        src_type = str(record.get("source_type") or "chat").strip().lower()
+        if src_type not in ("chat", "chat_tool", "background"):
+            src_type = "chat"
         params = (
             created.isoformat(),
             str(record.get("umo") or ""),
@@ -203,6 +213,7 @@ class TurnStore:
             max(0, int(record.get("output_reasoning", 0) or 0)),
             est_json,
             1 if record.get("has_attribution") else 0,
+            src_type,
         )
 
         async with self._lock:
@@ -213,8 +224,8 @@ class TurnStore:
                     INSERT INTO turn_records (
                         created_at, umo, session_label, provider_id, model,
                         prompt_preview, input_other, input_cached, cache_creation,
-                        output_total, output_reasoning, est_json, has_attribution
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        output_total, output_reasoning, est_json, has_attribution, source_type
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )
@@ -255,10 +266,13 @@ class TurnStore:
         model: str | None = None,
         umo: str | None = None,
         query: str | None = None,
+        include_background: bool = False,
     ) -> list[dict[str, Any]]:
         """Fetch matching turn rows ordered newest-first."""
         clauses: list[str] = []
         args: list[Any] = []
+        if not include_background:
+            clauses.append("source_type != 'background'")
         if start_utc is not None:
             clauses.append("created_at >= ?")
             args.append(start_utc.astimezone(UTC).isoformat())
@@ -291,6 +305,7 @@ class TurnStore:
                     except Exception:
                         d["est"] = {}
                     d["has_attribution"] = bool(d.get("has_attribution"))
+                    d["source_type"] = str(d.get("source_type") or "chat")
                     d["is_native_legacy"] = False
                     out.append(d)
                 return out
@@ -310,6 +325,7 @@ class TurnStore:
                 except Exception:
                     d["est"] = {}
                 d["has_attribution"] = bool(d.get("has_attribution"))
+                d["source_type"] = str(d.get("source_type") or "chat")
                 d["is_native_legacy"] = False
                 return d
 
@@ -326,11 +342,27 @@ class TurnStore:
 
             return await asyncio.to_thread(_models)
 
-    async def count_records(self) -> int:
+    async def count_records(self, *, include_background: bool = True) -> int:
         async with self._lock:
             def _count() -> int:
                 conn = self._ensure_conn_sync()
-                row = conn.execute("SELECT COUNT(*) AS cnt FROM turn_records").fetchone()
+                sql = (
+                    "SELECT COUNT(*) AS cnt FROM turn_records"
+                    if include_background
+                    else "SELECT COUNT(*) AS cnt FROM turn_records WHERE source_type != 'background'"
+                )
+                row = conn.execute(sql).fetchone()
+                return int(row["cnt"] or 0) if row else 0
+
+            return await asyncio.to_thread(_count)
+
+    async def count_background_records(self) -> int:
+        async with self._lock:
+            def _count() -> int:
+                conn = self._ensure_conn_sync()
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM turn_records WHERE source_type = 'background'"
+                ).fetchone()
                 return int(row["cnt"] or 0) if row else 0
 
             return await asyncio.to_thread(_count)
@@ -408,7 +440,7 @@ def enrich_turn_row(
         "has_attribution": alloc["has_attribution"],
         "allocation_mode": alloc["allocation_mode"],
         "is_native_legacy": False,
-        "source_type": "chat",
+        "source_type": str(row.get("source_type") or "chat"),
         "agent_type": "",
         "breakdown": alloc["breakdown"],
         "plugin_injected_sub": alloc["plugin_injected_sub"],
@@ -438,7 +470,10 @@ def aggregate_summary(
         out_total = 0
         out_reason = 0
         unpriced = 0
+        bg_calls = 0
         for r in raw_rows:
+            if str(r.get("source_type") or "chat") == "background":
+                bg_calls += 1
             base_price, _, _ = match_pricing(r.get("model"), custom_pricing)
             dt_utc = parse_iso_utc(r.get("created_at"))
             eff_price, _ = resolve_effective_price(base_price, dt_utc, local_tz)
@@ -479,6 +514,7 @@ def aggregate_summary(
             "cache_hit_rate": round(hit_rate, 2),
             "avg_cost_usd": round(avg_cost, 6),
             "unpriced_calls": unpriced,
+            "background_calls": bg_calls,
         }
 
     kpis = _compute_kpis(rows)

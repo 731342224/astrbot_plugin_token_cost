@@ -261,6 +261,7 @@ export interface KpiStats {
   cache_hit_rate: number;
   avg_cost_usd: number;
   unpriced_calls: number;
+  background_calls?: number;
 }
 
 export interface TrendPoint {
@@ -308,7 +309,9 @@ export interface SummaryResponse {
   retain_days?: number;
   record_prompt_preview?: boolean;
   allocation_mode?: AllocationMode;
+  include_background?: boolean;
   stored_records_count?: number;
+  background_records_count?: number;
   plugin_version?: string;
   timezone: string;
   last_updated: string;
@@ -354,7 +357,7 @@ export interface TurnRecordItem {
   matched_period?: MatchedPeriodInfo | null;
   has_attribution: boolean;
   is_native_legacy: boolean;
-  source_type?: "chat" | "plugin_bg" | "legacy";
+  source_type?: "chat" | "chat_tool" | "background";
   agent_type?: string;
   plugin_injected_tokens: number;
   plugin_injected_cost_usd: number | null;
@@ -371,7 +374,9 @@ export interface RecordsResponse {
   currency: CurrencyCode;
   usd_to_cny: number;
   retain_days?: number;
+  include_background?: boolean;
   stored_records_count?: number;
+  background_records_count?: number;
 }
 
 export interface TurnRecordDetail extends TurnRecordItem {
@@ -402,7 +407,9 @@ export interface PricingResponse {
   retain_days: number;
   record_prompt_preview: boolean;
   allocation_mode: AllocationMode;
+  include_background: boolean;
   stored_records_count: number;
+  background_records_count?: number;
   custom_pricing: Record<string, PriceRule>;
   configured_models: ConfiguredModelInfo[];
   observed_models: string[];

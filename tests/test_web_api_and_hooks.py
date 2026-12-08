@@ -116,9 +116,38 @@ from astrbot.core.star import star as stub_core_star, star_handler as stub_core_
 from astrbot_plugin_token_cost.main import Main
 
 
+class _FakeProvider:
+    def __init__(self) -> None:
+        self.stream_steps: list[Any] = []
+
+    def meta(self):
+        return SimpleNamespace(id="prov_1", model="claude-sonnet-4.6")
+
+    def get_model(self):
+        return "claude-sonnet-4.6"
+
+    async def text_chat(self, prompt=None, **kwargs):
+        return SimpleNamespace(
+            usage=SimpleNamespace(input_other=300, input_cached=100, output=850),
+            raw_completion=SimpleNamespace(
+                model="deepseek-chat",
+                usage={"completion_tokens_details": {"reasoning_tokens": 200}},
+            ),
+        )
+
+    async def text_chat_stream(self, prompt=None, **kwargs):
+        for step in self.stream_steps:
+            # Also exercise nested call inside stream to verify re-entrancy guard (no double counting!)
+            if isinstance(step, dict) and step.get("call_inner"):
+                await self.text_chat(prompt="nested-ignored")
+            yield SimpleNamespace(is_chunk=True, usage=None, raw_completion=None)
+            yield step["resp"]
+
+
 class _FakeContext:
     def __init__(self) -> None:
         self.routes: list[tuple] = []
+        self.provider = _FakeProvider()
 
     def register_web_api(self, route, handler, methods, desc):
         self.routes.append((route, handler, methods, desc))
@@ -155,11 +184,11 @@ class _FakeContext:
             ],
         }
 
+    def get_all_providers(self):
+        return [self.provider]
+
     def get_using_provider(self, umo=None):
-        return SimpleNamespace(
-            meta=lambda: SimpleNamespace(id="prov_1", model="claude-sonnet-4.6"),
-            get_model=lambda: "claude-sonnet-4.6",
-        )
+        return self.provider
 
 
 class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
@@ -260,31 +289,65 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(gen_out, ["chunk"])
                 await plugin.on_llm_request_tail(event, req)
 
-                resp = SimpleNamespace(
+                # Simulate 2-step ToolLoop via Provider.text_chat_stream:
+                # Step 1: intermediate tool call (would previously be missed by on_llm_response!)
+                # Step 2: final assistant reply (also passes through on_llm_response -> must NOT double count)
+                step1_resp = SimpleNamespace(
+                    is_chunk=False,
+                    tools_call_name=["weather"],
                     usage=SimpleNamespace(input_other=500, input_cached=1000, output=200),
                     raw_completion=SimpleNamespace(
                         model="claude-sonnet-4.6",
                         usage={"completion_tokens_details": {"reasoning_tokens": 50}},
                     ),
                 )
-                await plugin.on_llm_response(event, resp)
+                step2_resp = SimpleNamespace(
+                    is_chunk=False,
+                    tools_call_name=[],
+                    usage=SimpleNamespace(input_other=600, input_cached=1200, output=150),
+                    raw_completion=SimpleNamespace(
+                        model="claude-sonnet-4.6",
+                        usage={"completion_tokens_details": {"reasoning_tokens": 30}},
+                    ),
+                )
+
+                ctx.provider.stream_steps = [{"resp": step1_resp, "call_inner": True}]
+                _ = [c async for c in ctx.provider.text_chat_stream(prompt=req.prompt, contexts=req.contexts)]
+
+                ctx.provider.stream_steps = [{"resp": step2_resp}]
+                _ = [
+                    c
+                    async for c in ctx.provider.text_chat_stream(
+                        prompt=req.prompt,
+                        contexts=req.contexts + [{"role": "tool", "tool_call_id": "w1", "content": "晴 22度"}],
+                    )
+                ]
+
+                # Final on_llm_response runs -> must NOT duplicate step2_resp, and clears active chat ctx
+                await plugin.on_llm_response(event, step2_resp)
+
+                # Outside active chat turn: standalone background call via text_chat -> recorded as source_type="background"
+                await ctx.provider.text_chat(prompt="[记忆整理] 总结今日要点")
 
                 # Fail-open check with broken objects
                 await plugin.on_llm_request_head(None, None)  # type: ignore[arg-type]
                 await plugin.on_llm_response(None, None)  # type: ignore[arg-type]
 
-                # Test /cost command
+                # Test /cost command (default excludes background, notes 1 bg call)
                 cmd_outputs = [out async for out in plugin.cmd_cost(event, "today")]
                 self.assertEqual(len(cmd_outputs), 1)
                 self.assertIn("Token 花费统计", cmd_outputs[0])
                 self.assertIn("claude-sonnet-4.6", cmd_outputs[0])
+                self.assertIn("后台插件调用", cmd_outputs[0])
 
-                # Test Web API summary using AstrBot 4.30 PluginRequest shape (.query, no .args)
+                # Test Web API summary default (chat only = 2 calls: chat_tool + chat; background_records_count = 1)
                 stub_web.request = SimpleNamespace(query={"range": "today"}, method="GET")
                 summary_res = await plugin.web_api.api_summary()
                 self.assertTrue(summary_res["success"])
-                self.assertEqual(summary_res["data"]["plugin_version"], "2.1.0")
-                self.assertEqual(summary_res["data"]["kpis"]["calls"], 1)
+                self.assertEqual(summary_res["data"]["plugin_version"], "2.2.0")
+                self.assertEqual(summary_res["data"]["kpis"]["calls"], 2)
+                self.assertEqual(summary_res["data"]["background_records_count"], 1)
+                self.assertFalse(summary_res["data"]["include_background"])
                 self.assertGreater(
                     summary_res["data"]["global_breakdown"]["dimensions"]["knowledge_base"]["tokens"],
                     0,
@@ -298,6 +361,16 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                     {p["display_name"] for p in summary_plugs},
                     {"长期记忆助手", "网页搜索助手", "异步生成插件"},
                 )
+
+                # Test include_bg=1 includes the background call (calls=3) without polluting attribution
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "include_bg": "1"}, method="GET"
+                )
+                summary_bg = await plugin.web_api.api_summary()
+                self.assertTrue(summary_bg["success"])
+                self.assertEqual(summary_bg["data"]["kpis"]["calls"], 3)
+                self.assertEqual(summary_bg["data"]["kpis"]["background_calls"], 1)
+                self.assertEqual(summary_bg["data"]["global_breakdown"]["attributed_calls"], 2)
 
                 # Test Web API /plugins endpoint (including trend series)
                 stub_web.request = SimpleNamespace(
@@ -316,21 +389,27 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 summary_quart = await plugin.web_api.api_summary()
                 self.assertTrue(summary_quart["success"])
 
-                # Test Web API records list & detail (including path_params fallback)
+                # Test Web API records list & detail (including chat_tool + chat + background)
                 stub_web.request = SimpleNamespace(
-                    query={"range": "today", "page": "1"}, method="GET"
+                    query={"range": "today", "page": "1", "include_bg": "0"}, method="GET"
                 )
                 rec_res = await plugin.web_api.api_records()
                 self.assertTrue(rec_res["success"])
-                self.assertEqual(rec_res["data"]["total"], 1)
+                self.assertEqual(rec_res["data"]["total"], 2)
+                self.assertEqual(
+                    {it["source_type"] for it in rec_res["data"]["items"]},
+                    {"chat", "chat_tool"},
+                )
                 self.assertIn("cache_hit_rate", rec_res["data"]["items"][0])
-                rec_id = rec_res["data"]["items"][0]["id"]
+                tool_rec = next(it for it in rec_res["data"]["items"] if it["source_type"] == "chat_tool")
+                rec_id = tool_rec["id"]
 
                 stub_web.request = SimpleNamespace(
                     query={}, path_params={"record_id": str(rec_id)}, method="GET"
                 )
                 detail_res = await plugin.web_api.api_record_detail()
                 self.assertTrue(detail_res["success"])
+                self.assertEqual(detail_res["data"]["source_type"], "chat_tool")
                 self.assertEqual(detail_res["data"]["breakdown"]["output_reasoning"]["tokens"], 50)
                 self.assertGreater(
                     detail_res["data"]["plugin_injected_sub"]["injected_extra"]["tokens"], 0
@@ -411,18 +490,19 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(retain_res["data"]["retain_days"], 30)
                 self.assertIn("deepseek-flash", retain_res["data"]["custom_pricing"])
 
-                # Export filtered records as UTF-8 BOM CSV
+                # Export filtered records as UTF-8 BOM CSV (chat-only = 2 rows, include_bg=1 = 3 rows)
                 stub_web.request = SimpleNamespace(
-                    query={"range": "today", "currency": "CNY"}, method="GET"
+                    query={"range": "today", "currency": "CNY", "include_bg": "0"}, method="GET"
                 )
                 export_res = await plugin.web_api.api_export_records()
                 self.assertTrue(export_res["success"])
-                self.assertEqual(export_res["data"]["count"], 1)
+                self.assertEqual(export_res["data"]["count"], 2)
                 self.assertTrue(export_res["data"]["filename"].endswith(".csv"))
                 csv_text = export_res["data"]["csv"]
-                self.assertTrue(csv_text.startswith("\ufeffID,时间,会话,模型"))
+                self.assertTrue(csv_text.startswith("\ufeffID,时间,调用类型,会话,模型"))
                 self.assertIn("claude-sonnet-4.6", csv_text)
                 self.assertIn("'=HYPERLINK", csv_text)
+                self.assertIn("工具调用轮次", csv_text)
 
                 # Verify /plugins trend cost is > 0 after pricing is configured
                 stub_web.request = SimpleNamespace(
@@ -439,7 +519,7 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={}, method="POST", json=_clear_no_confirm)
                 clear_fail = await plugin.web_api.api_clear_records()
                 self.assertFalse(clear_fail["success"])
-                self.assertEqual(await plugin.store.count_records(), 1)
+                self.assertEqual(await plugin.store.count_records(), 3)
 
                 async def _clear_confirmed(default=None):
                     return {"confirm": True}
@@ -447,14 +527,16 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={}, method="POST", json=_clear_confirmed)
                 clear_ok = await plugin.web_api.api_clear_records()
                 self.assertTrue(clear_ok["success"])
-                self.assertEqual(clear_ok["data"]["deleted"], 1)
+                self.assertEqual(clear_ok["data"]["deleted"], 3)
                 self.assertEqual(await plugin.store.count_records(), 0)
             finally:
                 await plugin.terminate()
-                # Verify wrapped handlers were cleanly restored to originals
+                # Verify wrapped handlers and providers were cleanly restored to originals
                 self.assertIs(h_mem.handler, _mem_hook)
                 self.assertIs(h_search.handler, _search_hook)
                 self.assertIs(h_gen.handler, _FakePluginInstance._async_gen_unbound)
+                self.assertFalse(getattr(ctx.provider.text_chat, "_token_cost_prov_wrapped", False))
+                self.assertFalse(getattr(ctx.provider.text_chat_stream, "_token_cost_prov_wrapped", False))
                 stub_core_handler.star_handlers_registry._items = []
                 stub_core_star.star_map.clear()
 

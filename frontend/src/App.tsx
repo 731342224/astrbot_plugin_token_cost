@@ -37,6 +37,8 @@ export function App() {
   const [range, setRange] = useState<TimeRangeKey>("7d");
   const [currency, setCurrency] = useState<CurrencyCode>("CNY");
   const [usdToCny, setUsdToCny] = useState<number>(7.2);
+  const [includeBackground, setIncludeBackground] = useState<boolean>(false);
+  const [backgroundCount, setBackgroundCount] = useState<number>(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,11 +99,17 @@ export function App() {
   }, []);
 
   const loadSummary = useCallback(
-    async (b: PluginBridge, r: TimeRangeKey) => {
-      const res = await apiGet<SummaryResponse>(b, "summary", { range: r });
+    async (b: PluginBridge, r: TimeRangeKey, incBg: boolean) => {
+      const res = await apiGet<SummaryResponse>(b, "summary", {
+        range: r,
+        include_bg: incBg ? "1" : "0",
+      });
       setSummary(res);
       setCurrency((prev) => prev || res.currency);
       if (res.usd_to_cny > 0) setUsdToCny(res.usd_to_cny);
+      if (typeof res.background_records_count === "number") {
+        setBackgroundCount(res.background_records_count);
+      }
       return res;
     },
     [],
@@ -129,6 +137,7 @@ export function App() {
       u: string,
       q: string,
       p: number,
+      incBg: boolean,
     ) => {
       const res = await apiGet<RecordsResponse>(b, "records", {
         range: r,
@@ -137,8 +146,12 @@ export function App() {
         q,
         page: p,
         page_size: 25,
+        include_bg: incBg ? "1" : "0",
       });
       setRecords(res);
+      if (typeof res.background_records_count === "number") {
+        setBackgroundCount(res.background_records_count);
+      }
       return res;
     },
     [],
@@ -149,6 +162,12 @@ export function App() {
     setPricing(res);
     setCurrency(res.currency);
     if (res.usd_to_cny > 0) setUsdToCny(res.usd_to_cny);
+    if (typeof res.include_background === "boolean") {
+      setIncludeBackground(res.include_background);
+    }
+    if (typeof res.background_records_count === "number") {
+      setBackgroundCount(res.background_records_count);
+    }
     return res;
   }, []);
 
@@ -165,11 +184,19 @@ export function App() {
     setError(null);
     try {
       if (activeTab === "overview") {
-        await loadSummary(bridge, range);
+        await loadSummary(bridge, range, includeBackground);
       } else if (activeTab === "plugins") {
         await loadPlugins(bridge, range, selectedPlugin, pluginPage);
       } else if (activeTab === "records") {
-        await loadRecords(bridge, range, modelFilter, umoFilter, searchQuery, page);
+        await loadRecords(
+          bridge,
+          range,
+          modelFilter,
+          umoFilter,
+          searchQuery,
+          page,
+          includeBackground,
+        );
       } else {
         await loadPricing(bridge);
       }
@@ -182,6 +209,7 @@ export function App() {
     bridge,
     activeTab,
     range,
+    includeBackground,
     selectedPlugin,
     pluginPage,
     modelFilter,
@@ -221,13 +249,27 @@ export function App() {
     retain_days: number;
     record_prompt_preview: boolean;
     allocation_mode: AllocationMode;
+    include_background: boolean;
     custom_pricing: Record<string, PriceRule>;
   }) => {
     if (!bridge) return;
     await apiPost(bridge, "pricing", payload);
     setCurrency(payload.currency);
     setUsdToCny(payload.usd_to_cny);
+    setIncludeBackground(payload.include_background);
     await loadPricing(bridge);
+  };
+
+  const handleToggleBackground = async () => {
+    const next = !includeBackground;
+    setIncludeBackground(next);
+    setPage(1);
+    if (!bridge) return;
+    try {
+      await apiPost(bridge, "pricing", { include_background: next });
+    } catch {
+      // Keep UI responsive even if persistence call fails transiently
+    }
   };
 
   const handleExportCsv = async () => {
@@ -242,6 +284,7 @@ export function App() {
           umo: umoFilter,
           q: searchQuery,
           currency,
+          include_bg: includeBackground ? "1" : "0",
         },
       );
       const blob = new Blob([res.csv], { type: "text/csv;charset=utf-8;" });
@@ -269,8 +312,8 @@ export function App() {
       setDetail(null);
       setPage(1);
       await Promise.all([
-        loadSummary(bridge, range),
-        loadRecords(bridge, range, modelFilter, umoFilter, searchQuery, 1),
+        loadSummary(bridge, range, includeBackground),
+        loadRecords(bridge, range, modelFilter, umoFilter, searchQuery, 1, includeBackground),
       ]);
       return res.deleted ?? 0;
     } catch (err) {
@@ -296,8 +339,11 @@ export function App() {
         onThemeToggle={() => setIsDark((d) => !d)}
         loading={loading}
         onRefresh={refreshActive}
+        includeBackground={includeBackground}
+        backgroundCount={backgroundCount}
+        onToggleBackground={handleToggleBackground}
         isDevMock={isDevMock}
-        version={summary?.plugin_version || "2.1.0"}
+        version={summary?.plugin_version || "2.2.0"}
       />
 
       <main className="mx-auto max-w-[1380px] px-4 py-5 sm:px-6">

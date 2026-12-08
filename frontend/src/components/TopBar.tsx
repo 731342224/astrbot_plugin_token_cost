@@ -13,6 +13,9 @@ interface TopBarProps {
   onThemeToggle: () => void;
   loading: boolean;
   onRefresh: () => void;
+  includeBackground: boolean;
+  backgroundCount: number;
+  onToggleBackground: () => void;
   isDevMock: boolean;
   version?: string;
 }
@@ -43,8 +46,11 @@ export function TopBar({
   onThemeToggle,
   loading,
   onRefresh,
+  includeBackground,
+  backgroundCount,
+  onToggleBackground,
   isDevMock,
-  version = "2.1.0",
+  version = "2.2.0",
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
@@ -74,6 +80,30 @@ export function TopBar({
 
           {/* Mobile quick buttons */}
           <div className="flex items-center gap-1.5 lg:hidden">
+            {activeTab !== "pricing" && activeTab !== "plugins" && (
+              <button
+                type="button"
+                onClick={onToggleBackground}
+                title="开启后将后台插件单独调用（如记忆整理、主动唤醒等）一并计入总览与明细，便于与官方后台账单对账"
+                className={`flex h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors ${
+                  includeBackground
+                    ? "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                    : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    includeBackground ? "bg-violet-500" : "bg-zinc-400"
+                  }`}
+                />
+                <span>含后台</span>
+                {backgroundCount > 0 && (
+                  <span className="rounded bg-black/5 px-1 text-[10px] dark:bg-white/10">
+                    {backgroundCount}
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={onCurrencyToggle}
@@ -151,6 +181,31 @@ export function TopBar({
             )}
 
             <div className="hidden lg:flex items-center gap-1.5">
+              {activeTab !== "pricing" && activeTab !== "plugins" && (
+                <button
+                  type="button"
+                  onClick={onToggleBackground}
+                  title="开启后将后台插件单独调用（如记忆整理、主动唤醒等）一并计入总览与明细，便于与官方后台账单对账"
+                  className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium tabular-nums transition-colors ${
+                    includeBackground
+                      ? "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                      : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      includeBackground ? "bg-violet-500" : "bg-zinc-400"
+                    }`}
+                  />
+                  <span>含后台</span>
+                  {backgroundCount > 0 && (
+                    <span className="rounded bg-[var(--bg-subtle)] px-1 text-[10px]">
+                      {backgroundCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onCurrencyToggle}

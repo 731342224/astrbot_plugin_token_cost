@@ -83,6 +83,16 @@ export function DetailDrawer({
                   {detail.model}
                 </span>
               )}
+              {detail?.source_type === "chat_tool" && (
+                <span className="rounded bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-600 dark:text-teal-400">
+                  工具轮次
+                </span>
+              )}
+              {detail?.source_type === "background" && (
+                <span className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
+                  后台调用
+                </span>
+              )}
             </div>
             {detail && (
               <p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
@@ -156,7 +166,9 @@ export function DetailDrawer({
 
                 {!detail.has_attribution ? (
                 <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-3.5 text-xs text-amber-700 dark:text-amber-300">
-                  本轮未采集到上下文快照，仅保留真实总 Token 与费用。
+                  {detail.source_type === "background"
+                    ? "该记录来自其他插件或后台任务（不经过对话钩子），已通过底层 Provider 观测直接捕获，仅保留真实总 Token 与花费用于官网对账（不计入对话 10 维拆解）。"
+                    : "本轮未采集到上下文快照，仅保留真实总 Token 与费用。"}
                 </div>
               ) : (
                 <>
