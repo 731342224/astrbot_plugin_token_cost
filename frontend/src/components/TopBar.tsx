@@ -14,7 +14,6 @@ interface TopBarProps {
   loading: boolean;
   onRefresh: () => void;
   includeBackground: boolean;
-  backgroundCount: number;
   onToggleBackground: () => void;
   isDevMock: boolean;
   version?: string;
@@ -47,10 +46,9 @@ export function TopBar({
   loading,
   onRefresh,
   includeBackground,
-  backgroundCount,
   onToggleBackground,
   isDevMock,
-  version = "2.2.0",
+  version = "2.3.0",
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">
@@ -97,11 +95,6 @@ export function TopBar({
                   }`}
                 />
                 <span>含后台</span>
-                {backgroundCount > 0 && (
-                  <span className="rounded bg-black/5 px-1 text-[10px] dark:bg-white/10">
-                    {backgroundCount}
-                  </span>
-                )}
               </button>
             )}
             <button
@@ -198,11 +191,6 @@ export function TopBar({
                     }`}
                   />
                   <span>含后台</span>
-                  {backgroundCount > 0 && (
-                    <span className="rounded bg-[var(--bg-subtle)] px-1 text-[10px]">
-                      {backgroundCount}
-                    </span>
-                  )}
                 </button>
               )}
 

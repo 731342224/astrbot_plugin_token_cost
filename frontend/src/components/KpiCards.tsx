@@ -140,7 +140,9 @@ export function KpiCards({
       {/* Calls */}
       <div className="card-surface p-4">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-medium text-[var(--text-muted)]">对话调用次数</span>
+          <span className="text-xs font-medium text-[var(--text-muted)]">
+            {(kpis.background_calls ?? 0) > 0 ? "API 调用次数" : "对话调用次数"}
+          </span>
           <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
             <Activity className="h-4 w-4" />
           </span>
@@ -151,10 +153,30 @@ export function KpiCards({
           </span>
           <DeltaPill delta={callsDelta} />
         </div>
-        <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-          {kpis.output_reasoning > 0
-            ? `含深度思考 ${formatTokens(kpis.output_reasoning)} tokens`
-            : "仅统计真实对话链路调用"}
+        <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+          {(() => {
+            const parts: string[] = [];
+            if ((kpis.tool_calls ?? 0) > 0) parts.push(`含 ${kpis.tool_calls} 次工具轮次`);
+            if ((kpis.background_calls ?? 0) > 0) parts.push(`${kpis.background_calls} 次后台`);
+            if (parts.length > 0) {
+              if (kpis.output_reasoning > 0) {
+                parts.push(`思考 ${formatTokens(kpis.output_reasoning)}`);
+              }
+              return parts.map((p, idx) => (
+                <span key={p} className="inline-flex items-center gap-1.5">
+                  {idx > 0 && <span className="text-[var(--border-strong)]">·</span>}
+                  <span>{p}</span>
+                </span>
+              ));
+            }
+            return (
+              <span>
+                {kpis.output_reasoning > 0
+                  ? `含深度思考 ${formatTokens(kpis.output_reasoning)} tokens`
+                  : "仅统计真实对话链路调用"}
+              </span>
+            );
+          })()}
         </div>
       </div>
     </div>

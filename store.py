@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS turn_records (
     output_reasoning INTEGER NOT NULL DEFAULT 0,
     est_json TEXT NOT NULL DEFAULT '{}',
     has_attribution INTEGER NOT NULL DEFAULT 0,
-    source_type TEXT NOT NULL DEFAULT 'chat'
+    source_type TEXT NOT NULL DEFAULT 'chat',
+    caller_plugin TEXT NOT NULL DEFAULT '',
+    caller_display_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_turns_created_at ON turn_records(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_turns_umo_created ON turn_records(umo, created_at DESC);
@@ -171,6 +173,10 @@ class TurnStore:
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(turn_records)").fetchall()}
             if "source_type" not in cols:
                 conn.execute("ALTER TABLE turn_records ADD COLUMN source_type TEXT NOT NULL DEFAULT 'chat'")
+            if "caller_plugin" not in cols:
+                conn.execute("ALTER TABLE turn_records ADD COLUMN caller_plugin TEXT NOT NULL DEFAULT ''")
+            if "caller_display_name" not in cols:
+                conn.execute("ALTER TABLE turn_records ADD COLUMN caller_display_name TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_turns_source_created ON turn_records(source_type, created_at DESC);"
             )
@@ -214,6 +220,8 @@ class TurnStore:
             est_json,
             1 if record.get("has_attribution") else 0,
             src_type,
+            str(record.get("caller_plugin") or "").strip(),
+            str(record.get("caller_display_name") or "").strip(),
         )
 
         async with self._lock:
@@ -224,8 +232,9 @@ class TurnStore:
                     INSERT INTO turn_records (
                         created_at, umo, session_label, provider_id, model,
                         prompt_preview, input_other, input_cached, cache_creation,
-                        output_total, output_reasoning, est_json, has_attribution, source_type
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        output_total, output_reasoning, est_json, has_attribution,
+                        source_type, caller_plugin, caller_display_name
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )
@@ -267,11 +276,16 @@ class TurnStore:
         umo: str | None = None,
         query: str | None = None,
         include_background: bool = False,
+        source_type: str | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch matching turn rows ordered newest-first."""
         clauses: list[str] = []
         args: list[Any] = []
-        if not include_background:
+        st = str(source_type or "").strip().lower()
+        if st in ("chat", "chat_tool", "background"):
+            clauses.append("source_type = ?")
+            args.append(st)
+        elif not include_background:
             clauses.append("source_type != 'background'")
         if start_utc is not None:
             clauses.append("created_at >= ?")
@@ -287,8 +301,10 @@ class TurnStore:
             args.append(umo)
         if query:
             like = f"%{query.strip()}%"
-            clauses.append("(prompt_preview LIKE ? OR model LIKE ? OR umo LIKE ? OR session_label LIKE ?)")
-            args.extend([like, like, like, like])
+            clauses.append(
+                "(prompt_preview LIKE ? OR model LIKE ? OR umo LIKE ? OR session_label LIKE ? OR caller_plugin LIKE ? OR caller_display_name LIKE ?)"
+            )
+            args.extend([like, like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM turn_records {where_sql} ORDER BY created_at DESC, id DESC"
@@ -306,6 +322,8 @@ class TurnStore:
                         d["est"] = {}
                     d["has_attribution"] = bool(d.get("has_attribution"))
                     d["source_type"] = str(d.get("source_type") or "chat")
+                    d["caller_plugin"] = str(d.get("caller_plugin") or "")
+                    d["caller_display_name"] = str(d.get("caller_display_name") or "")
                     d["is_native_legacy"] = False
                     out.append(d)
                 return out
@@ -326,6 +344,8 @@ class TurnStore:
                     d["est"] = {}
                 d["has_attribution"] = bool(d.get("has_attribution"))
                 d["source_type"] = str(d.get("source_type") or "chat")
+                d["caller_plugin"] = str(d.get("caller_plugin") or "")
+                d["caller_display_name"] = str(d.get("caller_display_name") or "")
                 d["is_native_legacy"] = False
                 return d
 
@@ -441,6 +461,8 @@ def enrich_turn_row(
         "allocation_mode": alloc["allocation_mode"],
         "is_native_legacy": False,
         "source_type": str(row.get("source_type") or "chat"),
+        "caller_plugin": str(row.get("caller_plugin") or ""),
+        "caller_display_name": str(row.get("caller_display_name") or ""),
         "agent_type": "",
         "breakdown": alloc["breakdown"],
         "plugin_injected_sub": alloc["plugin_injected_sub"],
@@ -470,10 +492,17 @@ def aggregate_summary(
         out_total = 0
         out_reason = 0
         unpriced = 0
+        chat_calls = 0
+        tool_calls = 0
         bg_calls = 0
         for r in raw_rows:
-            if str(r.get("source_type") or "chat") == "background":
+            src = str(r.get("source_type") or "chat")
+            if src == "background":
                 bg_calls += 1
+            elif src == "chat_tool":
+                tool_calls += 1
+            else:
+                chat_calls += 1
             base_price, _, _ = match_pricing(r.get("model"), custom_pricing)
             dt_utc = parse_iso_utc(r.get("created_at"))
             eff_price, _ = resolve_effective_price(base_price, dt_utc, local_tz)
@@ -514,6 +543,8 @@ def aggregate_summary(
             "cache_hit_rate": round(hit_rate, 2),
             "avg_cost_usd": round(avg_cost, 6),
             "unpriced_calls": unpriced,
+            "chat_calls": chat_calls,
+            "tool_calls": tool_calls,
             "background_calls": bg_calls,
         }
 
@@ -735,105 +766,196 @@ def aggregate_plugins(
     plugin_name: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    mode: str = "all",
 ) -> dict[str, Any]:
-    """Aggregate per-plugin injection costs across all dialogue turns and return trend + per-turn breakdown."""
+    """Aggregate per-plugin injection and background direct call costs across turns."""
     local_tz = tz or _default_tz()
-    total_dialogue_cost = 0.0
-    total_dialogue_tokens = 0
+    m = (mode or "all").strip().lower()
+    if m not in ("all", "injected", "background"):
+        m = "all"
+
+    baseline_cost = 0.0
+    baseline_tokens = 0
+    baseline_calls = 0
     plugin_total_cost = 0.0
     plugin_total_tokens = 0
+    injected_total_cost = 0.0
+    injected_total_tokens = 0
+    injected_calls = 0
+    background_total_cost = 0.0
+    background_total_tokens = 0
+    background_calls = 0
 
     plugin_map: dict[str, dict[str, Any]] = {}
     turns_by_plugin: dict[str, list[dict[str, Any]]] = {}
     trend_map: dict[str, dict[str, Any]] = {}
 
+    def _ensure_plugin_acc(pname: str, pdisp: str) -> dict[str, Any]:
+        acc = plugin_map.get(pname)
+        if acc is None:
+            acc = {
+                "name": pname,
+                "display_name": pdisp or pname,
+                "calls": 0,
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+                "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
+                "injected_calls": 0,
+                "injected_tokens": 0,
+                "injected_cost_usd": 0.0,
+                "background_calls": 0,
+                "background_tokens": 0,
+                "background_cost_usd": 0.0,
+            }
+            plugin_map[pname] = acc
+        elif acc["display_name"] == pname and pdisp and pdisp != pname:
+            acc["display_name"] = pdisp
+        return acc
+
     for r in rows:
         en = enrich_turn_row(r, pricing_cfg, tz=local_tz)
+        src = str(en.get("source_type") or "chat")
+        is_bg = src == "background"
         t_cost = float(en.get("cost_usd") or 0.0)
         t_tok = int(en.get("total_tokens") or 0)
-        total_dialogue_cost += t_cost
-        total_dialogue_tokens += t_tok
+        in_scope = m == "all" or (m == "background" and is_bg) or (m == "injected" and not is_bg)
 
-        dt = parse_iso_utc(en.get("created_at"))
         tb: dict[str, Any] | None = None
-        if dt is not None:
-            dt_local = dt.astimezone(local_tz)
-            if bucket_mode == "hour":
-                b_key = dt_local.strftime("%Y-%m-%d %H:00")
-                b_label = dt_local.strftime("%H:00")
-            else:
-                b_key = dt_local.strftime("%Y-%m-%d")
-                b_label = dt_local.strftime("%m-%d")
-            tb = trend_map.setdefault(
-                b_key,
-                {
-                    "bucket": b_key,
-                    "label": b_label,
-                    "total_dialogue_cost_usd": 0.0,
-                    "total_plugin_cost_usd": 0.0,
-                    "total_plugin_tokens": 0,
-                    "by_plugin": {},
-                    "calls": 0,
-                },
-            )
-            tb["total_dialogue_cost_usd"] += t_cost
-            tb["calls"] += 1
+        if in_scope:
+            baseline_cost += t_cost
+            baseline_tokens += t_tok
+            baseline_calls += 1
+            dt = parse_iso_utc(en.get("created_at"))
+            if dt is not None:
+                dt_local = dt.astimezone(local_tz)
+                if bucket_mode == "hour":
+                    b_key = dt_local.strftime("%Y-%m-%d %H:00")
+                    b_label = dt_local.strftime("%H:00")
+                else:
+                    b_key = dt_local.strftime("%Y-%m-%d")
+                    b_label = dt_local.strftime("%m-%d")
+                tb = trend_map.setdefault(
+                    b_key,
+                    {
+                        "bucket": b_key,
+                        "label": b_label,
+                        "total_dialogue_cost_usd": 0.0,
+                        "total_plugin_cost_usd": 0.0,
+                        "total_plugin_tokens": 0,
+                        "by_plugin": {},
+                        "calls": 0,
+                    },
+                )
+                tb["total_dialogue_cost_usd"] += t_cost
+                tb["calls"] += 1
 
-        for pitem in en.get("plugin_injected_by_plugin") or []:
-            pname = str(pitem.get("name") or "").strip()
-            if not pname:
-                continue
-            ptok = int(pitem.get("tokens") or 0)
-            pcost = float(pitem.get("cost_usd") or 0.0) if pitem.get("cost_usd") is not None else 0.0
-            has_cost = pitem.get("cost_usd") is not None
-            ch_map = pitem.get("channels") or {}
-            clean_ch = {ch: int(ch_map.get(ch, 0) or 0) for ch in PLUGIN_CHANNELS}
+        if not is_bg:
+            injected_list = en.get("plugin_injected_by_plugin") or []
+            if injected_list:
+                injected_calls += 1
+            for pitem in injected_list:
+                pname = str(pitem.get("name") or "").strip()
+                if not pname:
+                    continue
+                pdisp = str(pitem.get("display_name") or pname).strip() or pname
+                ptok = int(pitem.get("tokens") or 0)
+                has_cost = pitem.get("cost_usd") is not None
+                pcost = float(pitem.get("cost_usd") or 0.0) if has_cost else 0.0
+                ch_map = pitem.get("channels") or {}
+                clean_ch = {ch: int(ch_map.get(ch, 0) or 0) for ch in PLUGIN_CHANNELS}
 
-            plugin_total_tokens += ptok
-            plugin_total_cost += pcost
+                injected_total_tokens += ptok
+                injected_total_cost += pcost
 
-            if tb is not None:
-                tb["total_plugin_cost_usd"] += pcost
-                tb["total_plugin_tokens"] += ptok
-                prev_pc, prev_pt = tb["by_plugin"].get(pname, (0.0, 0))
-                tb["by_plugin"][pname] = (prev_pc + pcost, prev_pt + ptok)
+                if m in ("all", "injected"):
+                    plugin_total_tokens += ptok
+                    plugin_total_cost += pcost
+                    if tb is not None:
+                        tb["total_plugin_cost_usd"] += pcost
+                        tb["total_plugin_tokens"] += ptok
+                        prev_pc, prev_pt = tb["by_plugin"].get(pname, (0.0, 0))
+                        tb["by_plugin"][pname] = (prev_pc + pcost, prev_pt + ptok)
 
-            acc = plugin_map.setdefault(
-                pname,
-                {
-                    "name": pname,
-                    "display_name": str(pitem.get("display_name") or pname),
-                    "calls": 0,
-                    "tokens": 0,
-                    "cost_usd": 0.0,
-                    "has_cost": False,
-                    "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
-                },
-            )
-            acc["calls"] += 1
-            acc["tokens"] += ptok
-            acc["cost_usd"] += pcost
-            acc["has_cost"] = acc["has_cost"] or has_cost
-            for ch in PLUGIN_CHANNELS:
-                acc["channels"][ch] += clean_ch[ch]
+                    acc = _ensure_plugin_acc(pname, pdisp)
+                    acc["calls"] += 1
+                    acc["tokens"] += ptok
+                    acc["cost_usd"] += pcost
+                    acc["has_cost"] = acc["has_cost"] or has_cost
+                    acc["injected_calls"] += 1
+                    acc["injected_tokens"] += ptok
+                    acc["injected_cost_usd"] += pcost
+                    for ch in PLUGIN_CHANNELS:
+                        acc["channels"][ch] += clean_ch[ch]
 
-            turns_by_plugin.setdefault(pname, []).append(
-                {
-                    "id": en["id"],
-                    "created_at": en["created_at"],
-                    "umo": en["umo"],
-                    "session_label": en["session_label"],
-                    "model": en["model"],
-                    "prompt_preview": en["prompt_preview"],
-                    "turn_total_tokens": t_tok,
-                    "turn_cost_usd": en["cost_usd"],
-                    "plugin_tokens": ptok,
-                    "plugin_cost_usd": round(pcost, 6) if has_cost else None,
-                    "plugin_pct_of_turn": round(float(pitem.get("pct") or 0.0), 2),
-                    "channels": clean_ch,
-                    "matched_period": en.get("matched_period"),
-                }
-            )
+                    turns_by_plugin.setdefault(pname, []).append(
+                        {
+                            "id": en["id"],
+                            "created_at": en["created_at"],
+                            "umo": en["umo"],
+                            "session_label": en["session_label"],
+                            "model": en["model"],
+                            "prompt_preview": en["prompt_preview"],
+                            "turn_total_tokens": t_tok,
+                            "turn_cost_usd": en["cost_usd"],
+                            "plugin_tokens": ptok,
+                            "plugin_cost_usd": round(pcost, 6) if has_cost else None,
+                            "plugin_pct_of_turn": round(float(pitem.get("pct") or 0.0), 2),
+                            "channels": clean_ch,
+                            "call_kind": "injected",
+                            "source_type": src,
+                            "matched_period": en.get("matched_period"),
+                        }
+                    )
+        else:
+            background_calls += 1
+            background_total_tokens += t_tok
+            has_cost = en.get("cost_usd") is not None
+            pcost = t_cost if has_cost else 0.0
+            background_total_cost += pcost
+
+            if m in ("all", "background"):
+                pname = str(en.get("caller_plugin") or "").strip() or "__unknown_bg__"
+                pdisp = str(en.get("caller_display_name") or "").strip() or (
+                    "未知后台调用" if pname == "__unknown_bg__" else pname
+                )
+                plugin_total_tokens += t_tok
+                plugin_total_cost += pcost
+
+                if tb is not None:
+                    tb["total_plugin_cost_usd"] += pcost
+                    tb["total_plugin_tokens"] += t_tok
+                    prev_pc, prev_pt = tb["by_plugin"].get(pname, (0.0, 0))
+                    tb["by_plugin"][pname] = (prev_pc + pcost, prev_pt + t_tok)
+
+                acc = _ensure_plugin_acc(pname, pdisp)
+                acc["calls"] += 1
+                acc["tokens"] += t_tok
+                acc["cost_usd"] += pcost
+                acc["has_cost"] = acc["has_cost"] or has_cost
+                acc["background_calls"] += 1
+                acc["background_tokens"] += t_tok
+                acc["background_cost_usd"] += pcost
+
+                turns_by_plugin.setdefault(pname, []).append(
+                    {
+                        "id": en["id"],
+                        "created_at": en["created_at"],
+                        "umo": en["umo"],
+                        "session_label": en["session_label"],
+                        "model": en["model"],
+                        "prompt_preview": en["prompt_preview"],
+                        "turn_total_tokens": t_tok,
+                        "turn_cost_usd": en["cost_usd"],
+                        "plugin_tokens": t_tok,
+                        "plugin_cost_usd": round(pcost, 6) if has_cost else None,
+                        "plugin_pct_of_turn": 100.0,
+                        "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
+                        "call_kind": "background",
+                        "source_type": "background",
+                        "matched_period": en.get("matched_period"),
+                    }
+                )
 
     plugins_out: list[dict[str, Any]] = []
     for acc in sorted(
@@ -845,9 +967,9 @@ def aggregate_plugins(
         tok = acc["tokens"]
         c_usd = acc["cost_usd"]
         pct_of_total = (
-            (c_usd / total_dialogue_cost * 100.0)
-            if total_dialogue_cost > 0
-            else ((tok / total_dialogue_tokens * 100.0) if total_dialogue_tokens > 0 else 0.0)
+            (c_usd / baseline_cost * 100.0)
+            if baseline_cost > 0
+            else ((tok / baseline_tokens * 100.0) if baseline_tokens > 0 else 0.0)
         )
         share_of_plugins = (
             (c_usd / plugin_total_cost * 100.0)
@@ -866,6 +988,12 @@ def aggregate_plugins(
                 "pct": round(pct_of_total, 2),
                 "share_of_plugins_pct": round(share_of_plugins, 2),
                 "channels": acc["channels"],
+                "injected_calls": acc["injected_calls"],
+                "injected_tokens": acc["injected_tokens"],
+                "injected_cost_usd": round(acc["injected_cost_usd"], 6),
+                "background_calls": acc["background_calls"],
+                "background_tokens": acc["background_tokens"],
+                "background_cost_usd": round(acc["background_cost_usd"], 6),
             }
         )
 
@@ -895,20 +1023,27 @@ def aggregate_plugins(
     page_slice = selected_turns[offset : offset + page_size]
 
     plugin_share_pct = (
-        (plugin_total_cost / total_dialogue_cost * 100.0)
-        if total_dialogue_cost > 0
-        else ((plugin_total_tokens / total_dialogue_tokens * 100.0) if total_dialogue_tokens > 0 else 0.0)
+        (plugin_total_cost / baseline_cost * 100.0)
+        if baseline_cost > 0
+        else ((plugin_total_tokens / baseline_tokens * 100.0) if baseline_tokens > 0 else 0.0)
     )
 
     return {
+        "mode": m,
         "summary": {
-            "total_dialogue_cost_usd": round(total_dialogue_cost, 6),
-            "total_dialogue_tokens": total_dialogue_tokens,
-            "total_calls": len(rows),
+            "total_dialogue_cost_usd": round(baseline_cost, 6),
+            "total_dialogue_tokens": baseline_tokens,
+            "total_calls": baseline_calls,
             "plugin_total_cost_usd": round(plugin_total_cost, 6),
             "plugin_total_tokens": plugin_total_tokens,
             "plugin_share_pct": round(plugin_share_pct, 2),
             "active_plugins_count": len(plugins_out),
+            "injected_cost_usd": round(injected_total_cost, 6),
+            "injected_tokens": injected_total_tokens,
+            "injected_calls": injected_calls,
+            "background_cost_usd": round(background_total_cost, 6),
+            "background_tokens": background_total_tokens,
+            "background_calls": background_calls,
         },
         "trend": trend_out,
         "plugins": plugins_out,

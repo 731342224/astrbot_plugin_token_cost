@@ -21,7 +21,7 @@ from .store import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_token_cost"
-PLUGIN_VERSION = "2.2.0"
+PLUGIN_VERSION = "2.3.0"
 
 
 def _resolve_include_bg(req: Any, pricing_cfg: dict[str, Any]) -> bool:
@@ -213,6 +213,7 @@ class TokenCostWebApi:
         umo: str | None = None,
         query: str | None = None,
         include_background: bool = False,
+        source_type: str | None = None,
     ) -> list[dict[str, Any]]:
         store: TurnStore = self.plugin.store
         return await store.fetch_rows(
@@ -222,6 +223,7 @@ class TokenCostWebApi:
             umo=umo,
             query=query,
             include_background=include_background,
+            source_type=source_type,
         )
 
     async def api_summary(self, **kwargs: Any) -> dict[str, Any]:
@@ -270,12 +272,15 @@ class TokenCostWebApi:
             return _err(f"加载总览数据失败: {e}")
 
     async def api_plugins(self, **kwargs: Any) -> dict[str, Any]:
-        """GET /plugins?range=...&plugin=...&page=1&page_size=20"""
+        """GET /plugins?range=...&plugin=...&mode=all|injected|background&page=1&page_size=20"""
         try:
             req = _get_request()
             range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
             if range_key not in ("today", "7d", "30d", "month", "all"):
                 range_key = "7d"
+            mode = str(_get_query_param(req, "mode", "all") or "all").strip().lower()
+            if mode not in ("all", "injected", "background"):
+                mode = "all"
             plugin_name = str(_get_query_param(req, "plugin", "") or "").strip() or None
             try:
                 page = max(1, int(_get_query_param(req, "page", 1)))
@@ -288,7 +293,7 @@ class TokenCostWebApi:
 
             tz = resolve_timezone(self.plugin.context)
             start_utc, end_utc, _, _, bucket_mode = compute_time_windows(range_key, tz=tz)
-            rows = await self._combined_rows(start_utc, end_utc, include_background=False)
+            rows = await self._combined_rows(start_utc, end_utc, include_background=True)
             pricing_cfg = self.plugin.get_pricing_config()
             data = aggregate_plugins(
                 rows,
@@ -298,6 +303,7 @@ class TokenCostWebApi:
                 plugin_name=plugin_name,
                 page=page,
                 page_size=page_size,
+                mode=mode,
             )
             data["range"] = range_key
             data["currency"] = pricing_cfg["currency"]
@@ -308,13 +314,15 @@ class TokenCostWebApi:
             return _err(f"加载插件花费统计失败: {e}")
 
     async def api_records(self, **kwargs: Any) -> dict[str, Any]:
-        """GET /records?range=...&model=...&umo=...&q=...&page=1&page_size=25"""
+        """GET /records?range=...&model=...&umo=...&q=...&source_type=...&page=1&page_size=25"""
         try:
             req = _get_request()
             range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
             model = str(_get_query_param(req, "model", "") or "").strip() or None
             umo = str(_get_query_param(req, "umo", "") or "").strip() or None
             query = str(_get_query_param(req, "q", "") or "").strip() or None
+            raw_src = str(_get_query_param(req, "source_type", "") or "").strip().lower()
+            source_type = raw_src if raw_src in ("chat", "chat_tool", "background") else None
             try:
                 page = max(1, int(_get_query_param(req, "page", 1)))
             except (TypeError, ValueError):
@@ -326,12 +334,13 @@ class TokenCostWebApi:
 
             pricing_cfg = self.plugin.get_pricing_config()
             include_bg = _resolve_include_bg(req, pricing_cfg)
+            effective_inc_bg = include_bg or (source_type == "background")
             tz = resolve_timezone(self.plugin.context)
             start_utc, end_utc, _, _, _ = compute_time_windows(range_key, tz=tz)
 
             # Unfiltered rows in window supply filter dropdown options
             all_window_rows = await self._combined_rows(
-                start_utc, end_utc, include_background=include_bg
+                start_utc, end_utc, include_background=effective_inc_bg
             )
             avail_models = sorted(
                 {str(r.get("model") or "unknown") for r in all_window_rows if r.get("model")}
@@ -350,9 +359,10 @@ class TokenCostWebApi:
                     model=model,
                     umo=umo,
                     query=query,
-                    include_background=include_bg,
+                    include_background=effective_inc_bg,
+                    source_type=source_type,
                 )
-                if (model or umo or query)
+                if (model or umo or query or source_type)
                 else all_window_rows
             )
 
@@ -396,6 +406,8 @@ class TokenCostWebApi:
                         "has_attribution": en["has_attribution"],
                         "is_native_legacy": en["is_native_legacy"],
                         "source_type": en["source_type"],
+                        "caller_plugin": en["caller_plugin"],
+                        "caller_display_name": en["caller_display_name"],
                         "agent_type": en["agent_type"],
                         "plugin_injected_tokens": en["breakdown"]["plugin_injected"]["tokens"],
                         "plugin_injected_cost_usd": en["breakdown"]["plugin_injected"]["cost_usd"],
@@ -423,7 +435,7 @@ class TokenCostWebApi:
             return _err(f"加载对话明细失败: {e}")
 
     async def api_export_records(self, **kwargs: Any) -> dict[str, Any]:
-        """GET /records/export?range=...&model=...&umo=...&q=...&currency=...&include_bg=..."""
+        """GET /records/export?range=...&model=...&umo=...&q=...&source_type=...&currency=...&include_bg=..."""
         try:
             req = _get_request()
             range_key = str(_get_query_param(req, "range", "7d") or "7d").lower()
@@ -432,9 +444,12 @@ class TokenCostWebApi:
             model = str(_get_query_param(req, "model", "") or "").strip() or None
             umo = str(_get_query_param(req, "umo", "") or "").strip() or None
             query = str(_get_query_param(req, "q", "") or "").strip() or None
+            raw_src = str(_get_query_param(req, "source_type", "") or "").strip().lower()
+            source_type = raw_src if raw_src in ("chat", "chat_tool", "background") else None
 
             pricing_cfg = self.plugin.get_pricing_config()
             include_bg = _resolve_include_bg(req, pricing_cfg)
+            effective_inc_bg = include_bg or (source_type == "background")
             req_currency = str(
                 _get_query_param(req, "currency", pricing_cfg.get("currency", "CNY")) or "CNY"
             ).upper()
@@ -449,7 +464,8 @@ class TokenCostWebApi:
                 model=model,
                 umo=umo,
                 query=query,
-                include_background=include_bg,
+                include_background=effective_inc_bg,
+                source_type=source_type,
             )
 
             from .store import parse_iso_utc
@@ -467,6 +483,7 @@ class TokenCostWebApi:
                     "ID",
                     "时间",
                     "调用类型",
+                    "发起插件",
                     "会话",
                     "模型",
                     "总Token",
@@ -510,6 +527,7 @@ class TokenCostWebApi:
                         en.get("id"),
                         time_str,
                         src_label,
+                        _csv_safe(en.get("caller_display_name") or ""),
                         _csv_safe(en.get("session_label") or en.get("umo") or ""),
                         _csv_safe(en.get("model") or ""),
                         int(en.get("total_tokens") or 0),

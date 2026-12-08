@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 import functools
 import inspect
 from pathlib import Path
+import re
+import sys
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -30,7 +32,7 @@ from .store import (
     format_session_label,
     resolve_timezone,
 )
-from .web_api import TokenCostWebApi
+from .web_api import PLUGIN_NAME, TokenCostWebApi
 
 _ACTIVE_CHAT_CTX: ContextVar[dict[str, Any] | None] = ContextVar(
     "_token_cost_active_chat", default=None
@@ -104,6 +106,166 @@ class Main(Star):
             return parts[-2], parts[-2]
         fallback = parts[-1] if parts else "unknown_plugin"
         return fallback, fallback
+
+    def _build_plugin_lookup(self) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
+        """Build lookup maps (by_module_path, by_dir_name) for loaded AstrBot plugins."""
+        by_mod: dict[str, tuple[str, str]] = {}
+        by_dir: dict[str, tuple[str, str]] = {}
+        candidates: list[Any] = []
+        try:
+            from astrbot.core.star.star import star_map
+
+            if isinstance(star_map, dict):
+                candidates.extend(star_map.values())
+        except Exception:
+            pass
+        try:
+            if hasattr(self.context, "get_all_stars"):
+                stars = self.context.get_all_stars()
+                if stars:
+                    candidates.extend(stars)
+        except Exception:
+            pass
+
+        for meta in candidates:
+            if meta is None:
+                continue
+            name = str(getattr(meta, "name", "") or "").strip()
+            disp = str(getattr(meta, "display_name", "") or name).strip() or name
+            if not name or name == PLUGIN_NAME:
+                continue
+            mod_path = str(getattr(meta, "module_path", "") or "").strip()
+            root_dir = str(getattr(meta, "root_dir_name", "") or "").strip()
+            if mod_path:
+                by_mod[mod_path] = (name, disp)
+                parts = [p for p in mod_path.split(".") if p]
+                if len(parts) >= 3 and parts[0] == "data" and parts[1] == "plugins":
+                    by_mod.setdefault(".".join(parts[:3]), (name, disp))
+                    by_dir.setdefault(parts[2], (name, disp))
+            if root_dir and root_dir != PLUGIN_NAME:
+                by_dir[root_dir] = (name, disp)
+        return by_mod, by_dir
+
+    def _detect_caller_plugin(self) -> tuple[str, str]:
+        """Inspect current Python call stack to identify which plugin/system initiated an LLM call."""
+        by_mod, by_dir = self._build_plugin_lookup()
+        saw_astrbot_core = False
+        frame: Any = None
+        try:
+            frame = sys._getframe(1)
+            depth = 0
+            while frame is not None and depth < 64:
+                depth += 1
+                mod = str(frame.f_globals.get("__name__") or "")
+                fname = str(frame.f_code.co_filename or "").replace("\\", "/")
+
+                if PLUGIN_NAME in mod or f"/{PLUGIN_NAME}/" in fname:
+                    frame = frame.f_back
+                    continue
+
+                if mod.startswith("astrbot."):
+                    saw_astrbot_core = True
+                elif mod:
+                    if mod in by_mod:
+                        return by_mod[mod]
+                    # Check package prefix matches (e.g. data.plugins.foo.bar -> data.plugins.foo)
+                    cur_mod = mod
+                    while "." in cur_mod:
+                        cur_mod = cur_mod.rsplit(".", 1)[0]
+                        if cur_mod in by_mod:
+                            return by_mod[cur_mod]
+
+                m = re.search(r"(?:^|/)data/plugins/([^/]+)/", fname)
+                if m:
+                    dir_name = m.group(1)
+                    if dir_name and dir_name != PLUGIN_NAME:
+                        return by_dir.get(dir_name) or (dir_name, dir_name)
+
+                parts = [p for p in mod.split(".") if p]
+                if len(parts) >= 3 and parts[0] == "data" and parts[1] == "plugins":
+                    dir_name = parts[2]
+                    if dir_name and dir_name != PLUGIN_NAME:
+                        return by_dir.get(dir_name) or (dir_name, dir_name)
+                for p in parts:
+                    if p.startswith("astrbot_plugin_") and p != PLUGIN_NAME:
+                        return by_dir.get(p) or self._resolve_plugin_identity(mod)
+
+                frame = frame.f_back
+        except Exception:
+            pass
+        finally:
+            frame = None
+
+        if saw_astrbot_core:
+            return "__astrbot_core__", "AstrBot 系统内置"
+        return "__unknown_bg__", "未知后台调用"
+
+    @staticmethod
+    def _extract_tool_call_info(obj: Any) -> tuple[bool, list[str]]:
+        """Detect whether a response or stream chunk invokes tools and extract tool names."""
+        if obj is None:
+            return False, []
+        has_tc = False
+        names: list[str] = []
+
+        def _add_name(raw_name: Any) -> None:
+            s = str(raw_name or "").strip()
+            if s and s not in names:
+                names.append(s)
+
+        tcn = getattr(obj, "tools_call_name", None)
+        if isinstance(tcn, (list, tuple)):
+            for item in tcn:
+                _add_name(item)
+            if tcn:
+                has_tc = True
+        elif isinstance(tcn, str) and tcn.strip():
+            _add_name(tcn)
+            has_tc = True
+
+        if getattr(obj, "tools_call_args", None) or getattr(obj, "tools_call_ids", None):
+            has_tc = True
+        if str(getattr(obj, "role", "") or "").lower() == "tool":
+            has_tc = True
+
+        raw = getattr(obj, "raw_completion", None)
+        if raw is not None:
+            choices = getattr(raw, "choices", None)
+            if choices is None and isinstance(raw, dict):
+                choices = raw.get("choices")
+            if isinstance(choices, list) and choices:
+                c0 = choices[0]
+                finish = getattr(c0, "finish_reason", None)
+                if finish is None and isinstance(c0, dict):
+                    finish = c0.get("finish_reason")
+                if str(finish or "").lower() == "tool_calls":
+                    has_tc = True
+                for attr in ("message", "delta"):
+                    msg = getattr(c0, attr, None)
+                    if msg is None and isinstance(c0, dict):
+                        msg = c0.get(attr)
+                    if msg is None:
+                        continue
+                    tcs = getattr(msg, "tool_calls", None)
+                    if tcs is None and isinstance(msg, dict):
+                        tcs = msg.get("tool_calls")
+                    if tcs:
+                        has_tc = True
+                        tc_list = tcs if isinstance(tcs, (list, tuple)) else [tcs]
+                        for tc in tc_list:
+                            fn = getattr(tc, "function", None)
+                            if fn is None and isinstance(tc, dict):
+                                fn = tc.get("function")
+                            fn_name = getattr(fn, "name", None) if fn is not None else None
+                            if fn_name is None and isinstance(fn, dict):
+                                fn_name = fn.get("name")
+                            if fn_name is None:
+                                fn_name = getattr(tc, "name", None) or (
+                                    tc.get("name") if isinstance(tc, dict) else None
+                                )
+                            _add_name(fn_name)
+
+        return has_tc, names
 
     @staticmethod
     def _extract_event_and_req(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, Any]:
@@ -373,14 +535,23 @@ class Main(Star):
                                     yield chunk
                                 return
 
+                            caller_plugin, caller_display = _pself._detect_caller_plugin()
                             tok = _IN_PROVIDER_CALL.set(True)
                             last_usage_resp: Any = None
+                            stream_has_tc = False
+                            stream_tc_names: list[str] = []
                             try:
                                 stream = _orig(*args, **kwargs)
                                 if inspect.isawaitable(stream):
                                     stream = await stream
                                 async for chunk in stream:
                                     try:
+                                        c_has_tc, c_names = _pself._extract_tool_call_info(chunk)
+                                        if c_has_tc:
+                                            stream_has_tc = True
+                                        for nm in c_names:
+                                            if nm not in stream_tc_names:
+                                                stream_tc_names.append(nm)
                                         u = extract_response_usage(chunk)
                                         if (
                                             u["input_other"]
@@ -397,7 +568,14 @@ class Main(Star):
                                 if last_usage_resp is not None:
                                     try:
                                         await _pself._record_provider_response(
-                                            _prov, last_usage_resp, args, kwargs
+                                            _prov,
+                                            last_usage_resp,
+                                            args,
+                                            kwargs,
+                                            caller_plugin=caller_plugin,
+                                            caller_display=caller_display,
+                                            extra_has_tool_call=stream_has_tc,
+                                            extra_tool_names=stream_tc_names,
                                         )
                                     except Exception as rec_err:
                                         logger.debug(
@@ -419,6 +597,7 @@ class Main(Star):
                                 res = _orig(*args, **kwargs)
                                 return await res if inspect.isawaitable(res) else res
 
+                            caller_plugin, caller_display = _pself._detect_caller_plugin()
                             tok = _IN_PROVIDER_CALL.set(True)
                             try:
                                 res = _orig(*args, **kwargs)
@@ -428,7 +607,14 @@ class Main(Star):
 
                             if resp is not None:
                                 try:
-                                    await _pself._record_provider_response(prov=_prov, resp=resp, args=args, kwargs=kwargs)
+                                    await _pself._record_provider_response(
+                                        prov=_prov,
+                                        resp=resp,
+                                        args=args,
+                                        kwargs=kwargs,
+                                        caller_plugin=caller_plugin,
+                                        caller_display=caller_display,
+                                    )
                                 except Exception as rec_err:
                                     logger.debug("[token_cost] text_chat 记录异常: %s", rec_err)
                             return resp
@@ -454,8 +640,12 @@ class Main(Star):
         self._wrapped_providers.clear()
 
     @staticmethod
-    def _build_step_est(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
-        """Build 10-dim attribution estimates from Provider.text_chat(_stream) arguments for follow-up tool steps."""
+    def _build_step_est(
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        base_est: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build 10-dim attribution estimates for follow-up tool steps, carrying forward plugin & KB shares."""
         prompt = kwargs.get("prompt")
         if prompt is None and args:
             prompt = args[0] if isinstance(args[0], str) else ""
@@ -480,7 +670,97 @@ class Main(Star):
                 snap["history_tool"] = snap.get("history_tool", 0) + extra_tool_tok
             except Exception:
                 pass
-        return compute_attribution_delta(snap, snap)
+        step_est: dict[str, Any] = compute_attribution_delta(snap, snap)
+        if not isinstance(base_est, dict) or not base_est:
+            return step_est
+
+        base_sys = max(0, int(base_est.get("injected_system", 0) or 0))
+        carry_sys = min(base_sys, step_est["system_base"])
+        step_est["system_base"] -= carry_sys
+        step_est["injected_system"] = carry_sys
+
+        base_tools = max(0, int(base_est.get("injected_tools", 0) or 0))
+        carry_tools = min(base_tools, step_est["tools_base"])
+        step_est["tools_base"] -= carry_tools
+        step_est["injected_tools"] = carry_tools
+
+        prev_extra = max(0, int(base_est.get("injected_extra", 0) or 0))
+        prev_prompt = max(0, int(base_est.get("injected_prompt", 0) or 0))
+        prev_hist = max(0, int(base_est.get("injected_history", 0) or 0))
+        carry_kb = max(0, int(base_est.get("knowledge_base", 0) or 0) - step_est["knowledge_base"])
+
+        pool = step_est["history_chat"] + step_est["user_text"]
+        need = prev_extra + prev_prompt + prev_hist + carry_kb
+        inj_extra = inj_prompt = inj_hist = add_kb = 0
+        if need > 0 and pool > 0:
+            scale = min(1.0, pool / need)
+            inj_extra = int(round(prev_extra * scale))
+            inj_prompt = int(round(prev_prompt * scale))
+            inj_hist = int(round(prev_hist * scale))
+            add_kb = int(round(carry_kb * scale))
+            overflow = (inj_extra + inj_prompt + inj_hist + add_kb) - pool
+            if overflow > 0:
+                vals = [inj_extra, inj_hist, inj_prompt, add_kb]
+                for i in range(4):
+                    cut = min(vals[i], overflow)
+                    vals[i] -= cut
+                    overflow -= cut
+                    if overflow <= 0:
+                        break
+                inj_extra, inj_hist, inj_prompt, add_kb = vals
+
+            deduct = inj_extra + inj_prompt + inj_hist + add_kb
+            from_hist = min(step_est["history_chat"], deduct)
+            step_est["history_chat"] -= from_hist
+            rem = deduct - from_hist
+            if rem > 0:
+                step_est["user_text"] = max(0, step_est["user_text"] - rem)
+
+        step_est["injected_extra"] = inj_extra
+        step_est["injected_prompt"] = inj_prompt
+        step_est["injected_history"] = inj_hist
+        step_est["knowledge_base"] += add_kb
+        step_est["plugin_injected"] = (
+            carry_sys + inj_extra + inj_prompt + carry_tools + inj_hist
+        )
+
+        raw_by_plugin = base_est.get("by_plugin")
+        if isinstance(raw_by_plugin, list) and raw_by_plugin:
+            ch_pairs = (
+                ("system", base_sys, carry_sys),
+                ("extra", prev_extra, inj_extra),
+                ("prompt", prev_prompt, inj_prompt),
+                ("tools", base_tools, carry_tools),
+                ("history", prev_hist, inj_hist),
+            )
+            carried_plugins: list[dict[str, Any]] = []
+            for item in raw_by_plugin:
+                if not isinstance(item, dict):
+                    continue
+                pname = str(item.get("name") or "").strip()
+                if not pname:
+                    continue
+                new_item: dict[str, Any] = {
+                    "name": pname,
+                    "display_name": str(item.get("display_name") or pname),
+                    "total": 0,
+                }
+                p_sum = 0
+                for ch_key, b_val, c_val in ch_pairs:
+                    orig_ch = max(0, int(item.get(ch_key, 0) or 0))
+                    if orig_ch > 0 and b_val > 0 and c_val > 0:
+                        scaled_ch = min(orig_ch, int(round(orig_ch * (c_val / b_val))))
+                    else:
+                        scaled_ch = 0
+                    new_item[ch_key] = scaled_ch
+                    p_sum += scaled_ch
+                if p_sum > 0:
+                    new_item["total"] = p_sum
+                    carried_plugins.append(new_item)
+            if carried_plugins:
+                step_est["by_plugin"] = carried_plugins
+
+        return step_est
 
     async def _record_provider_response(
         self,
@@ -488,6 +768,11 @@ class Main(Star):
         resp: Any,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        caller_plugin: str = "",
+        caller_display: str = "",
+        extra_has_tool_call: bool = False,
+        extra_tool_names: list[str] | None = None,
     ) -> None:
         """Record a completed provider response (active chat turn/tool-loop step OR standalone background call)."""
         if resp is None or getattr(resp, "_token_cost_recorded", False):
@@ -522,35 +807,45 @@ class Main(Star):
             and (time.monotonic() - float(chat_ctx.get("created_mono", 0))) < 300.0
         )
 
+        rec_caller_plugin = ""
+        rec_caller_display = ""
         if is_active_chat:
             chat_ctx["step"] = int(chat_ctx.get("step", 0)) + 1
             chat_ctx["recorded_by_provider"] = True
             step_num = chat_ctx["step"]
             c_meta = chat_ctx.get("meta") or {}
-            has_tool_call = bool(
-                getattr(resp, "tools_call_name", None) or getattr(resp, "tools_call_args", None)
-            )
+            resp_has_tc, resp_tc_names = self._extract_tool_call_info(resp)
+            tool_names = list(extra_tool_names or [])
+            for nm in resp_tc_names:
+                if nm not in tool_names:
+                    tool_names.append(nm)
+            has_tool_call = bool(extra_has_tool_call or resp_has_tc or tool_names)
             source_type = "chat_tool" if has_tool_call else "chat"
             est = (
                 chat_ctx.get("est")
                 if step_num == 1 and isinstance(chat_ctx.get("est"), dict)
-                else self._build_step_est(args, kwargs)
+                else self._build_step_est(args, kwargs, base_est=chat_ctx.get("est"))
             )
             umo = str(c_meta.get("umo") or kwargs.get("session_id") or "")
             session_label = str(c_meta.get("session_label") or format_session_label(umo))
             provider_id = prov_id or str(c_meta.get("provider_id") or "")
             model = str(usage.get("model") or kwargs.get("model") or c_meta.get("model") or prov_model or "").strip()
             prompt_preview = str(c_meta.get("prompt_preview") or "")
-            if step_num > 1 and has_tool_call:
-                tools_called = getattr(resp, "tools_call_name", None)
-                if isinstance(tools_called, list) and tools_called:
-                    t_names = ", ".join(str(x) for x in tools_called[:3])
-                    prompt_preview = f"[工具调用: {t_names}] {prompt_preview}".strip()
+            if has_tool_call and tool_names:
+                t_names = ", ".join(tool_names[:3])
+                prompt_preview = f"[工具调用: {t_names}] {prompt_preview}".strip()
         else:
             source_type = "background"
             est = {}
+            rec_caller_plugin = caller_plugin or "__unknown_bg__"
+            rec_caller_display = caller_display or "未知后台调用"
             umo = str(kwargs.get("session_id") or "")
-            session_label = format_session_label(umo) if umo else "后台任务 / 插件调用"
+            if umo:
+                session_label = f"{rec_caller_display} · {format_session_label(umo)}"
+            elif rec_caller_plugin != "__unknown_bg__":
+                session_label = f"{rec_caller_display} · 后台调用"
+            else:
+                session_label = "后台任务 / 插件调用"
             provider_id = prov_id
             model = str(usage.get("model") or kwargs.get("model") or prov_model or "").strip()
             prompt_preview = ""
@@ -579,6 +874,8 @@ class Main(Star):
             "est": est if isinstance(est, dict) else {},
             "has_attribution": has_attr,
             "source_type": source_type,
+            "caller_plugin": rec_caller_plugin,
+            "caller_display_name": rec_caller_display,
         }
         await self.store.insert_turn(record)
         retain = self._retain_days()

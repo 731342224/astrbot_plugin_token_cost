@@ -2,6 +2,8 @@ export type CurrencyCode = "CNY" | "USD";
 export type TimeRangeKey = "today" | "7d" | "30d" | "month" | "all";
 export type TabKey = "overview" | "plugins" | "records" | "pricing";
 export type AllocationMode = "prefix_cache" | "proportional";
+export type PluginFilterMode = "all" | "injected" | "background";
+export type SourceTypeFilter = "" | "chat" | "chat_tool" | "background";
 
 export type BreakdownDimensionKey =
   | "user_text"
@@ -194,6 +196,12 @@ export interface PluginSummaryStat {
   pct: number;
   share_of_plugins_pct: number;
   channels: PluginChannels;
+  injected_calls?: number;
+  injected_tokens?: number;
+  injected_cost_usd?: number | null;
+  background_calls?: number;
+  background_tokens?: number;
+  background_cost_usd?: number | null;
 }
 
 export interface PluginTurnItem {
@@ -209,6 +217,8 @@ export interface PluginTurnItem {
   plugin_cost_usd: number | null;
   plugin_pct_of_turn: number;
   channels: PluginChannels;
+  call_kind?: "injected" | "background";
+  source_type?: "chat" | "chat_tool" | "background";
   matched_period?: MatchedPeriodInfo | null;
 }
 
@@ -225,6 +235,7 @@ export interface PluginTrendPoint {
 
 export interface PluginsResponse {
   range: TimeRangeKey;
+  mode?: PluginFilterMode;
   currency: CurrencyCode;
   usd_to_cny: number;
   allocation_mode: AllocationMode;
@@ -236,6 +247,12 @@ export interface PluginsResponse {
     plugin_total_tokens: number;
     plugin_share_pct: number;
     active_plugins_count: number;
+    injected_cost_usd?: number;
+    injected_tokens?: number;
+    injected_calls?: number;
+    background_cost_usd?: number;
+    background_tokens?: number;
+    background_calls?: number;
   };
   trend: PluginTrendPoint[];
   plugins: PluginSummaryStat[];
@@ -261,6 +278,8 @@ export interface KpiStats {
   cache_hit_rate: number;
   avg_cost_usd: number;
   unpriced_calls: number;
+  chat_calls?: number;
+  tool_calls?: number;
   background_calls?: number;
 }
 
@@ -358,6 +377,8 @@ export interface TurnRecordItem {
   has_attribution: boolean;
   is_native_legacy: boolean;
   source_type?: "chat" | "chat_tool" | "background";
+  caller_plugin?: string;
+  caller_display_name?: string;
   agent_type?: string;
   plugin_injected_tokens: number;
   plugin_injected_cost_usd: number | null;

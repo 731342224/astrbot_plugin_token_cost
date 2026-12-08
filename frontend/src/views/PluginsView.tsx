@@ -18,15 +18,17 @@ import {
   YAxis,
 } from "recharts";
 import { convertUsd, currencySymbol, formatCost, formatDateTime, formatPct, formatTokens } from "../lib/format";
-import type { CurrencyCode, PluginChannels, PluginsResponse } from "../lib/types";
+import type { CurrencyCode, PluginChannels, PluginFilterMode, PluginsResponse } from "../lib/types";
 
 interface PluginsViewProps {
   data: PluginsResponse | null;
   loading: boolean;
   currency: CurrencyCode;
   usdToCny: number;
+  mode: PluginFilterMode;
   selectedPlugin: string;
   page: number;
+  onModeChange: (m: PluginFilterMode) => void;
   onSelectPlugin: (name: string) => void;
   onPageChange: (p: number) => void;
   onSelectRecord: (id: number) => void;
@@ -69,8 +71,10 @@ export function PluginsView({
   loading,
   currency,
   usdToCny,
+  mode,
   selectedPlugin,
   page,
+  onModeChange,
   onSelectPlugin,
   onPageChange,
   onSelectRecord,
@@ -115,13 +119,62 @@ export function PluginsView({
     ),
   }));
 
+  const bgCallsTotal = summary?.background_calls ?? 0;
+  const injCallsTotal = summary?.injected_calls ?? 0;
+
   return (
     <div className="space-y-5">
+      {/* Independent Source Mode Switcher */}
+      <div className="card-surface flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div>
+          <div className="text-xs font-semibold text-[var(--text-primary)]">统计口径</div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            独立切换查看各插件在「对话中注入」与「后台主动直调 LLM」的花费构成
+          </div>
+        </div>
+        <div className="flex items-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1">
+          {(
+            [
+              { key: "all", label: "全部开销" },
+              { key: "injected", label: "仅对话注入" },
+              { key: "background", label: "仅后台直调", count: bgCallsTotal },
+            ] as Array<{ key: PluginFilterMode; label: string; count?: number }>
+          ).map((opt) => {
+            const active = mode === opt.key;
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => onModeChange(opt.key)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
+                  active
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <span>{opt.label}</span>
+                {typeof opt.count === "number" && opt.count > 0 && (
+                  <span className="rounded bg-purple-500/12 px-1.5 py-0.5 text-[10px] tabular-nums text-purple-600 dark:text-purple-300">
+                    {opt.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="card-surface p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[var(--text-muted)]">插件注入总花费</span>
+            <span className="text-xs font-medium text-[var(--text-muted)]">
+              {mode === "background"
+                ? "插件后台直调花费"
+                : mode === "injected"
+                  ? "插件注入总花费"
+                  : "插件总花费"}
+            </span>
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-500/10 text-violet-600 dark:text-violet-400">
               <Coins className="h-4 w-4" />
             </span>
@@ -129,14 +182,24 @@ export function PluginsView({
           <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
             {formatCost(summary?.plugin_total_cost_usd ?? 0, currency, usdToCny)}
           </div>
-          <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-            占全部对话花费 {formatPct(summary?.plugin_share_pct ?? 0)}
+          <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+            {mode === "all" && bgCallsTotal > 0
+              ? `注入 ${formatCost(summary?.injected_cost_usd ?? 0, currency, usdToCny)} · 后台 ${formatCost(summary?.background_cost_usd ?? 0, currency, usdToCny)}`
+              : mode === "background"
+                ? `共 ${bgCallsTotal} 次后台 LLM 调用`
+                : `占全部对话花费 ${formatPct(summary?.plugin_share_pct ?? 0)}`}
           </div>
         </div>
 
         <div className="card-surface p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[var(--text-muted)]">插件注入 Token</span>
+            <span className="text-xs font-medium text-[var(--text-muted)]">
+              {mode === "background"
+                ? "后台直调 Token"
+                : mode === "injected"
+                  ? "插件注入 Token"
+                  : "插件消耗 Token"}
+            </span>
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
               <Cpu className="h-4 w-4" />
             </span>
@@ -144,14 +207,16 @@ export function PluginsView({
           <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
             {formatTokens(summary?.plugin_total_tokens ?? 0)}
           </div>
-          <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-            总对话 Token {formatTokens(summary?.total_dialogue_tokens ?? 0)}
+          <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+            {mode === "all" && bgCallsTotal > 0
+              ? `注入 ${formatTokens(summary?.injected_tokens ?? 0)} · 后台 ${formatTokens(summary?.background_tokens ?? 0)}`
+              : `口径内总 Token ${formatTokens(summary?.total_dialogue_tokens ?? 0)}`}
           </div>
         </div>
 
         <div className="card-surface p-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[var(--text-muted)]">有注入插件数</span>
+            <span className="text-xs font-medium text-[var(--text-muted)]">活跃插件数</span>
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400">
               <Puzzle className="h-4 w-4" />
             </span>
@@ -159,8 +224,10 @@ export function PluginsView({
           <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums text-[var(--text-primary)]">
             {summary?.active_plugins_count ?? 0}
           </div>
-          <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-            累计扫描 {summary?.total_calls ?? 0} 轮对话
+          <div className="mt-2 text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+            {mode === "all" && bgCallsTotal > 0
+              ? `注入 ${injCallsTotal} 轮 · 后台 ${bgCallsTotal} 次`
+              : `累计扫描 ${summary?.total_calls ?? 0} 次调用`}
           </div>
         </div>
 
@@ -186,9 +253,9 @@ export function PluginsView({
       <div className="card-surface p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)]">插件注入趋势对比</h3>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">插件消耗趋势对比</h3>
             <p className="text-xs text-[var(--text-muted)]">
-              全部插件总注入{activeMeta ? ` vs ${activeMeta.display_name}` : ""} · 便于发现装新插件或改配置后的开销波动
+              全部插件合计{activeMeta ? ` vs ${activeMeta.display_name}` : ""} · 便于发现装新插件、改配置或后台任务异常的开销波动
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -347,7 +414,7 @@ export function PluginsView({
 
           {plugins.length === 0 ? (
             <div className="py-12 text-center text-xs text-[var(--text-muted)]">
-              当前时间范围内暂无插件注入记录
+              当前筛选口径下暂无插件消耗记录
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -406,7 +473,7 @@ export function PluginsView({
                       </span>
                     </div>
 
-                    {activeTags.length > 0 && (
+                    {(activeTags.length > 0 || (p.background_calls ?? 0) > 0) && (
                       <div className="mt-2 flex flex-wrap gap-1">
                         {activeTags.map((t) => (
                           <span
@@ -416,6 +483,11 @@ export function PluginsView({
                             {t.label} {formatTokens(p.channels?.[t.key] ?? 0)}
                           </span>
                         ))}
+                        {(p.background_calls ?? 0) > 0 && (
+                          <span className="rounded border border-purple-500/20 bg-purple-500/10 px-1.5 py-0.5 text-[10px] tabular-nums text-purple-700 dark:text-purple-300">
+                            后台直调 {p.background_calls}次 · {formatTokens(p.background_tokens ?? 0)}
+                          </span>
+                        )}
                       </div>
                     )}
                   </button>
@@ -488,6 +560,11 @@ export function PluginsView({
                               <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
                                 {item.model}
                               </span>
+                              {item.source_type === "chat_tool" && (
+                                <span className="shrink-0 rounded bg-teal-500/10 px-1.5 py-0.5 text-[10px] font-medium text-teal-600 dark:text-teal-400">
+                                  工具轮次
+                                </span>
+                              )}
                               <ArrowUpRight className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100" />
                             </div>
                             <div className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
@@ -497,14 +574,20 @@ export function PluginsView({
 
                           <td className="px-3 py-3 align-middle">
                             <div className="flex flex-wrap gap-1">
-                              {tags.map((t) => (
-                                <span
-                                  key={t.key}
-                                  className={`rounded border px-1.5 py-0.5 text-[10px] tabular-nums ${t.badgeClass}`}
-                                >
-                                  {t.label} +{formatTokens(item.channels?.[t.key] ?? 0)}
+                              {item.call_kind === "background" ? (
+                                <span className="rounded border border-purple-500/20 bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+                                  后台直调
                                 </span>
-                              ))}
+                              ) : (
+                                tags.map((t) => (
+                                  <span
+                                    key={t.key}
+                                    className={`rounded border px-1.5 py-0.5 text-[10px] tabular-nums ${t.badgeClass}`}
+                                  >
+                                    {t.label} +{formatTokens(item.channels?.[t.key] ?? 0)}
+                                  </span>
+                                ))
+                              )}
                             </div>
                           </td>
 
@@ -513,8 +596,9 @@ export function PluginsView({
                               {formatCost(item.plugin_cost_usd, currency, usdToCny)}
                             </div>
                             <div className="text-[11px] text-[var(--text-muted)]">
-                              {formatTokens(item.plugin_tokens)} tok · 占本轮{" "}
-                              {formatPct(item.plugin_pct_of_turn)}
+                              {item.call_kind === "background"
+                                ? `${formatTokens(item.plugin_tokens)} tok · 整次后台调用`
+                                : `${formatTokens(item.plugin_tokens)} tok · 占本轮 ${formatPct(item.plugin_pct_of_turn)}`}
                             </div>
                           </td>
                         </tr>
@@ -558,16 +642,22 @@ export function PluginsView({
                           “{item.prompt_preview}”
                         </div>
                       )}
-                      {tags.length > 0 && (
+                      {(tags.length > 0 || item.call_kind === "background") && (
                         <div className="mt-2 flex flex-wrap gap-1">
-                          {tags.map((t) => (
-                            <span
-                              key={t.key}
-                              className={`rounded border px-1.5 py-0.5 text-[10px] tabular-nums ${t.badgeClass}`}
-                            >
-                              {t.label} +{formatTokens(item.channels?.[t.key] ?? 0)}
+                          {item.call_kind === "background" ? (
+                            <span className="rounded border border-purple-500/20 bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+                              后台直调
                             </span>
-                          ))}
+                          ) : (
+                            tags.map((t) => (
+                              <span
+                                key={t.key}
+                                className={`rounded border px-1.5 py-0.5 text-[10px] tabular-nums ${t.badgeClass}`}
+                              >
+                                {t.label} +{formatTokens(item.channels?.[t.key] ?? 0)}
+                              </span>
+                            ))
+                          )}
                         </div>
                       )}
                     </button>

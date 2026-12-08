@@ -11,10 +11,12 @@ import {
 import type {
   AllocationMode,
   CurrencyCode,
+  PluginFilterMode,
   PluginsResponse,
   PriceRule,
   PricingResponse,
   RecordsResponse,
+  SourceTypeFilter,
   SummaryResponse,
   TabKey,
   TimeRangeKey,
@@ -38,7 +40,6 @@ export function App() {
   const [currency, setCurrency] = useState<CurrencyCode>("CNY");
   const [usdToCny, setUsdToCny] = useState<number>(7.2);
   const [includeBackground, setIncludeBackground] = useState<boolean>(false);
-  const [backgroundCount, setBackgroundCount] = useState<number>(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,12 +49,14 @@ export function App() {
   const [pricing, setPricing] = useState<PricingResponse | null>(null);
 
   // Plugins tab filters
+  const [pluginMode, setPluginMode] = useState<PluginFilterMode>("all");
   const [selectedPlugin, setSelectedPlugin] = useState("");
   const [pluginPage, setPluginPage] = useState(1);
 
   // Records filters
   const [modelFilter, setModelFilter] = useState("");
   const [umoFilter, setUmoFilter] = useState("");
+  const [sourceTypeFilter, setSourceTypeFilter] = useState<SourceTypeFilter>("");
   const [searchQuery, setSearchQuery] = useState("");
   const [page, setPage] = useState(1);
 
@@ -107,18 +110,16 @@ export function App() {
       setSummary(res);
       setCurrency((prev) => prev || res.currency);
       if (res.usd_to_cny > 0) setUsdToCny(res.usd_to_cny);
-      if (typeof res.background_records_count === "number") {
-        setBackgroundCount(res.background_records_count);
-      }
       return res;
     },
     [],
   );
 
   const loadPlugins = useCallback(
-    async (b: PluginBridge, r: TimeRangeKey, plug: string, p: number) => {
+    async (b: PluginBridge, r: TimeRangeKey, m: PluginFilterMode, plug: string, p: number) => {
       const res = await apiGet<PluginsResponse>(b, "plugins", {
         range: r,
+        mode: m,
         plugin: plug,
         page: p,
         page_size: 20,
@@ -135,6 +136,7 @@ export function App() {
       r: TimeRangeKey,
       m: string,
       u: string,
+      src: SourceTypeFilter,
       q: string,
       p: number,
       incBg: boolean,
@@ -143,15 +145,13 @@ export function App() {
         range: r,
         model: m,
         umo: u,
+        source_type: src,
         q,
         page: p,
         page_size: 25,
         include_bg: incBg ? "1" : "0",
       });
       setRecords(res);
-      if (typeof res.background_records_count === "number") {
-        setBackgroundCount(res.background_records_count);
-      }
       return res;
     },
     [],
@@ -164,9 +164,6 @@ export function App() {
     if (res.usd_to_cny > 0) setUsdToCny(res.usd_to_cny);
     if (typeof res.include_background === "boolean") {
       setIncludeBackground(res.include_background);
-    }
-    if (typeof res.background_records_count === "number") {
-      setBackgroundCount(res.background_records_count);
     }
     return res;
   }, []);
@@ -186,13 +183,14 @@ export function App() {
       if (activeTab === "overview") {
         await loadSummary(bridge, range, includeBackground);
       } else if (activeTab === "plugins") {
-        await loadPlugins(bridge, range, selectedPlugin, pluginPage);
+        await loadPlugins(bridge, range, pluginMode, selectedPlugin, pluginPage);
       } else if (activeTab === "records") {
         await loadRecords(
           bridge,
           range,
           modelFilter,
           umoFilter,
+          sourceTypeFilter,
           searchQuery,
           page,
           includeBackground,
@@ -210,10 +208,12 @@ export function App() {
     activeTab,
     range,
     includeBackground,
+    pluginMode,
     selectedPlugin,
     pluginPage,
     modelFilter,
     umoFilter,
+    sourceTypeFilter,
     searchQuery,
     page,
     loadSummary,
@@ -282,6 +282,7 @@ export function App() {
           range,
           model: modelFilter,
           umo: umoFilter,
+          source_type: sourceTypeFilter,
           q: searchQuery,
           currency,
           include_bg: includeBackground ? "1" : "0",
@@ -313,7 +314,16 @@ export function App() {
       setPage(1);
       await Promise.all([
         loadSummary(bridge, range, includeBackground),
-        loadRecords(bridge, range, modelFilter, umoFilter, searchQuery, 1, includeBackground),
+        loadRecords(
+          bridge,
+          range,
+          modelFilter,
+          umoFilter,
+          sourceTypeFilter,
+          searchQuery,
+          1,
+          includeBackground,
+        ),
       ]);
       return res.deleted ?? 0;
     } catch (err) {
@@ -340,10 +350,9 @@ export function App() {
         loading={loading}
         onRefresh={refreshActive}
         includeBackground={includeBackground}
-        backgroundCount={backgroundCount}
         onToggleBackground={handleToggleBackground}
         isDevMock={isDevMock}
-        version={summary?.plugin_version || "2.2.0"}
+        version={summary?.plugin_version || "2.3.0"}
       />
 
       <main className="mx-auto max-w-[1380px] px-4 py-5 sm:px-6">
@@ -361,12 +370,14 @@ export function App() {
             onDrillModel={(m) => {
               setModelFilter(m);
               setUmoFilter("");
+              setSourceTypeFilter("");
               setPage(1);
               setActiveTab("records");
             }}
             onDrillSession={(u) => {
               setUmoFilter(u);
               setModelFilter("");
+              setSourceTypeFilter("");
               setPage(1);
               setActiveTab("records");
             }}
@@ -384,8 +395,13 @@ export function App() {
             loading={loading}
             currency={currency}
             usdToCny={usdToCny}
+            mode={pluginMode}
             selectedPlugin={selectedPlugin}
             page={pluginPage}
+            onModeChange={(m) => {
+              setPluginMode(m);
+              setPluginPage(1);
+            }}
             onSelectPlugin={(pname) => {
               setSelectedPlugin(pname);
               setPluginPage(1);
@@ -403,6 +419,7 @@ export function App() {
             usdToCny={usdToCny}
             modelFilter={modelFilter}
             umoFilter={umoFilter}
+            sourceTypeFilter={sourceTypeFilter}
             searchQuery={searchQuery}
             page={page}
             onModelFilterChange={(m) => {
@@ -413,6 +430,10 @@ export function App() {
               setUmoFilter(u);
               setPage(1);
             }}
+            onSourceTypeFilterChange={(s) => {
+              setSourceTypeFilter(s);
+              setPage(1);
+            }}
             onSearchChange={(q) => {
               setSearchQuery(q);
               setPage(1);
@@ -420,6 +441,7 @@ export function App() {
             onClearFilters={() => {
               setModelFilter("");
               setUmoFilter("");
+              setSourceTypeFilter("");
               setSearchQuery("");
               setPage(1);
             }}

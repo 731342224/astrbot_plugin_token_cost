@@ -140,7 +140,15 @@ class _FakeProvider:
             # Also exercise nested call inside stream to verify re-entrancy guard (no double counting!)
             if isinstance(step, dict) and step.get("call_inner"):
                 await self.text_chat(prompt="nested-ignored")
-            yield SimpleNamespace(is_chunk=True, usage=None, raw_completion=None)
+            if isinstance(step, dict) and step.get("split_tc_chunk"):
+                yield SimpleNamespace(
+                    is_chunk=True,
+                    tools_call_name=step["split_tc_chunk"],
+                    usage=None,
+                    raw_completion=None,
+                )
+            else:
+                yield SimpleNamespace(is_chunk=True, usage=None, raw_completion=None)
             yield step["resp"]
 
 
@@ -290,11 +298,11 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 await plugin.on_llm_request_tail(event, req)
 
                 # Simulate 2-step ToolLoop via Provider.text_chat_stream:
-                # Step 1: intermediate tool call (would previously be missed by on_llm_response!)
-                # Step 2: final assistant reply (also passes through on_llm_response -> must NOT double count)
+                # Step 1: intermediate tool call (tool name on chunk 1, usage on chunk 2)
+                # Step 2: final assistant reply (must retain Step 1 plugin attribution, and not double-count on on_llm_response)
                 step1_resp = SimpleNamespace(
                     is_chunk=False,
-                    tools_call_name=["weather"],
+                    tools_call_name=[],
                     usage=SimpleNamespace(input_other=500, input_cached=1000, output=200),
                     raw_completion=SimpleNamespace(
                         model="claude-sonnet-4.6",
@@ -311,23 +319,40 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
 
-                ctx.provider.stream_steps = [{"resp": step1_resp, "call_inner": True}]
+                ctx.provider.stream_steps = [
+                    {"resp": step1_resp, "call_inner": True, "split_tc_chunk": ["weather"]}
+                ]
                 _ = [c async for c in ctx.provider.text_chat_stream(prompt=req.prompt, contexts=req.contexts)]
 
                 ctx.provider.stream_steps = [{"resp": step2_resp}]
                 _ = [
                     c
                     async for c in ctx.provider.text_chat_stream(
-                        prompt=req.prompt,
-                        contexts=req.contexts + [{"role": "tool", "tool_call_id": "w1", "content": "晴 22度"}],
+                        prompt="",
+                        system_prompt=req.system_prompt,
+                        contexts=req.contexts
+                        + [
+                            {"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "function": {"name": "weather"}}]},
+                            {"role": "tool", "tool_call_id": "w1", "content": "晴 22度"},
+                        ],
                     )
                 ]
 
                 # Final on_llm_response runs -> must NOT duplicate step2_resp, and clears active chat ctx
                 await plugin.on_llm_response(event, step2_resp)
 
-                # Outside active chat turn: standalone background call via text_chat -> recorded as source_type="background"
-                await ctx.provider.text_chat(prompt="[记忆整理] 总结今日要点")
+                # Outside active chat turn: simulate a third-party plugin calling text_chat directly
+                stub_core_star.star_map["packages.astrbot_plugin_diary.main"] = SimpleNamespace(
+                    name="astrbot_plugin_diary", display_name="日记长期记忆"
+                )
+                ns_bg: dict[str, object] = {"prov": ctx.provider}
+                exec(
+                    "async def _run_bg():\n"
+                    "    return await prov.text_chat(prompt='[记忆整理] 总结今日要点')\n",
+                    {"__name__": "packages.astrbot_plugin_diary.main", "prov": ctx.provider},
+                    ns_bg,
+                )
+                await ns_bg["_run_bg"]()  # type: ignore[misc]
 
                 # Fail-open check with broken objects
                 await plugin.on_llm_request_head(None, None)  # type: ignore[arg-type]
@@ -344,8 +369,9 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={"range": "today"}, method="GET")
                 summary_res = await plugin.web_api.api_summary()
                 self.assertTrue(summary_res["success"])
-                self.assertEqual(summary_res["data"]["plugin_version"], "2.2.0")
+                self.assertEqual(summary_res["data"]["plugin_version"], "2.3.0")
                 self.assertEqual(summary_res["data"]["kpis"]["calls"], 2)
+                self.assertEqual(summary_res["data"]["kpis"]["tool_calls"], 1)
                 self.assertEqual(summary_res["data"]["background_records_count"], 1)
                 self.assertFalse(summary_res["data"]["include_background"])
                 self.assertGreater(
@@ -372,17 +398,29 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary_bg["data"]["kpis"]["background_calls"], 1)
                 self.assertEqual(summary_bg["data"]["global_breakdown"]["attributed_calls"], 2)
 
-                # Test Web API /plugins endpoint (including trend series)
+                # Test Web API /plugins endpoint (mode=all includes injected 2 steps + diary background call)
                 stub_web.request = SimpleNamespace(
-                    query={"range": "today", "plugin": "astrbot_plugin_websearch"}, method="GET"
+                    query={"range": "today", "plugin": "astrbot_plugin_websearch", "mode": "all"},
+                    method="GET",
                 )
                 plugins_res = await plugin.web_api.api_plugins()
                 self.assertTrue(plugins_res["success"])
+                self.assertEqual(plugins_res["data"]["mode"], "all")
                 self.assertEqual(plugins_res["data"]["selected_plugin"], "astrbot_plugin_websearch")
-                self.assertEqual(plugins_res["data"]["records"]["total"], 1)
+                # Step 1 & Step 2 both carry plugin injection attribution
+                self.assertEqual(plugins_res["data"]["records"]["total"], 2)
                 self.assertGreater(plugins_res["data"]["records"]["items"][0]["channels"]["prompt"], 0)
                 self.assertGreater(len(plugins_res["data"]["trend"]), 0)
                 self.assertGreater(plugins_res["data"]["trend"][0]["total_plugin_tokens"], 0)
+                # Diary plugin should appear in mode=background with caller_display_name
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "mode": "background"}, method="GET"
+                )
+                plugins_bg = await plugin.web_api.api_plugins()
+                self.assertTrue(plugins_bg["success"])
+                self.assertEqual(plugins_bg["data"]["plugins"][0]["name"], "astrbot_plugin_diary")
+                self.assertEqual(plugins_bg["data"]["plugins"][0]["display_name"], "日记长期记忆")
+                self.assertEqual(plugins_bg["data"]["records"]["items"][0]["call_kind"], "background")
 
                 # Test Quart fallback (.args) also works
                 stub_web.request = SimpleNamespace(args={"range": "today"}, method="GET")
@@ -402,7 +440,21 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIn("cache_hit_rate", rec_res["data"]["items"][0])
                 tool_rec = next(it for it in rec_res["data"]["items"] if it["source_type"] == "chat_tool")
+                self.assertTrue(tool_rec["prompt_preview"].startswith("[工具调用: weather]"))
+                final_rec = next(it for it in rec_res["data"]["items"] if it["source_type"] == "chat")
+                self.assertGreater(final_rec["plugin_injected_tokens"], 0)
                 rec_id = tool_rec["id"]
+
+                # Filter records explicitly by source_type=background (must return diary caller even when include_bg=0)
+                stub_web.request = SimpleNamespace(
+                    query={"range": "today", "source_type": "background", "include_bg": "0"},
+                    method="GET",
+                )
+                bg_recs = await plugin.web_api.api_records()
+                self.assertTrue(bg_recs["success"])
+                self.assertEqual(bg_recs["data"]["total"], 1)
+                self.assertEqual(bg_recs["data"]["items"][0]["caller_plugin"], "astrbot_plugin_diary")
+                self.assertEqual(bg_recs["data"]["items"][0]["caller_display_name"], "日记长期记忆")
 
                 stub_web.request = SimpleNamespace(
                     query={}, path_params={"record_id": str(rec_id)}, method="GET"
@@ -499,7 +551,7 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(export_res["data"]["count"], 2)
                 self.assertTrue(export_res["data"]["filename"].endswith(".csv"))
                 csv_text = export_res["data"]["csv"]
-                self.assertTrue(csv_text.startswith("\ufeffID,时间,调用类型,会话,模型"))
+                self.assertTrue(csv_text.startswith("\ufeffID,时间,调用类型,发起插件,会话,模型"))
                 self.assertIn("claude-sonnet-4.6", csv_text)
                 self.assertIn("'=HYPERLINK", csv_text)
                 self.assertIn("工具调用轮次", csv_text)

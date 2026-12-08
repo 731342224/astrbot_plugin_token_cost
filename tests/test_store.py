@@ -110,7 +110,7 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "created_at": now.isoformat(),
                         "umo": "",
-                        "session_label": "后台任务 / 插件调用",
+                        "session_label": "长期记忆 · 后台调用",
                         "model": "deepseek-chat",
                         "prompt_preview": "[记忆提炼] 总结",
                         "input_other": 300,
@@ -120,23 +120,46 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                         "est": {},
                         "has_attribution": False,
                         "source_type": "background",
+                        "caller_plugin": "astrbot_plugin_mem",
+                        "caller_display_name": "长期记忆",
+                    }
+                )
+                await store.insert_turn(
+                    {
+                        "created_at": now.isoformat(),
+                        "umo": "aiocqhttp:FriendMessage:20002",
+                        "session_label": format_session_label("aiocqhttp:FriendMessage:20002"),
+                        "model": "claude-sonnet-4.6",
+                        "prompt_preview": "[工具调用: weather] 查天气",
+                        "input_other": 500,
+                        "input_cached": 500,
+                        "output_total": 100,
+                        "est": {"user_text": 40, "system_base": 960},
+                        "has_attribution": True,
+                        "source_type": "chat_tool",
                     }
                 )
 
-                self.assertEqual(await store.count_records(), 2)
-                self.assertEqual(await store.count_records(include_background=False), 1)
+                self.assertEqual(await store.count_records(), 3)
+                self.assertEqual(await store.count_records(include_background=False), 2)
                 self.assertEqual(await store.count_background_records(), 1)
 
                 chat_only = await store.fetch_rows(include_background=False)
-                self.assertEqual(len(chat_only), 1)
+                self.assertEqual(len(chat_only), 2)
                 with_bg = await store.fetch_rows(include_background=True)
-                self.assertEqual(len(with_bg), 2)
+                self.assertEqual(len(with_bg), 3)
+                only_tool = await store.fetch_rows(source_type="chat_tool")
+                self.assertEqual(len(only_tool), 1)
+                only_bg = await store.fetch_rows(source_type="background", query="长期记忆")
+                self.assertEqual(len(only_bg), 1)
+                self.assertEqual(only_bg[0]["caller_plugin"], "astrbot_plugin_mem")
 
                 summary = aggregate_summary(with_bg, [], pricing_cfg)
-                self.assertEqual(summary["kpis"]["calls"], 2)
+                self.assertEqual(summary["kpis"]["calls"], 3)
+                self.assertEqual(summary["kpis"]["tool_calls"], 1)
                 self.assertEqual(summary["kpis"]["background_calls"], 1)
-                self.assertEqual(summary["kpis"]["total_tokens"], 3400 + 1300)
-                self.assertEqual(summary["global_breakdown"]["attributed_calls"], 1)
+                self.assertEqual(summary["kpis"]["total_tokens"], 3400 + 1300 + 1100)
+                self.assertEqual(summary["global_breakdown"]["attributed_calls"], 2)
                 self.assertGreater(summary["kpis"]["cost_usd"], 0.0)
                 self.assertGreater(
                     summary["global_breakdown"]["dimensions"]["knowledge_base"]["tokens"], 0
@@ -147,9 +170,27 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(summary["models"]), 2)
                 self.assertEqual(len(summary["sessions"]), 2)
 
+                # Test aggregate_plugins across all / injected / background modes
+                plugins_all = aggregate_plugins(with_bg, pricing_cfg, mode="all")
+                self.assertEqual(plugins_all["mode"], "all")
+                self.assertEqual(plugins_all["summary"]["active_plugins_count"], 1)
+                self.assertEqual(plugins_all["plugins"][0]["name"], "astrbot_plugin_mem")
+                self.assertEqual(plugins_all["plugins"][0]["calls"], 2)
+                self.assertEqual(plugins_all["plugins"][0]["injected_calls"], 1)
+                self.assertEqual(plugins_all["plugins"][0]["background_calls"], 1)
+                self.assertEqual(plugins_all["summary"]["background_calls"], 1)
+                self.assertEqual(plugins_all["records"]["total"], 2)
+
+                plugins_inj = aggregate_plugins(with_bg, pricing_cfg, mode="injected")
+                self.assertEqual(plugins_inj["plugins"][0]["calls"], 1)
+                self.assertEqual(plugins_inj["records"]["items"][0]["id"], recent_id)
+                self.assertEqual(plugins_inj["records"]["items"][0]["call_kind"], "injected")
+
+                plugins_bg = aggregate_plugins(with_bg, pricing_cfg, mode="background")
+                self.assertEqual(plugins_bg["plugins"][0]["calls"], 1)
+                self.assertEqual(plugins_bg["records"]["items"][0]["call_kind"], "background")
+
                 plugins_agg = aggregate_plugins(chat_only, pricing_cfg)
-                self.assertEqual(plugins_agg["summary"]["active_plugins_count"], 1)
-                self.assertEqual(plugins_agg["plugins"][0]["name"], "astrbot_plugin_mem")
                 self.assertEqual(plugins_agg["plugins"][0]["calls"], 1)
                 self.assertGreater(plugins_agg["plugins"][0]["cost_usd"], 0.0)
                 self.assertEqual(len(plugins_agg["trend"]), 1)
@@ -201,6 +242,8 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 rows = await store.fetch_rows()
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["source_type"], "chat")
+                self.assertEqual(rows[0]["caller_plugin"], "")
+                self.assertEqual(rows[0]["caller_display_name"], "")
             finally:
                 await store.close()
 

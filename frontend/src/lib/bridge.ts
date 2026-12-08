@@ -406,6 +406,8 @@ const MOCK_RECORDS: TurnRecordDetail[] = [
     allocation_mode: "prefix_cache",
     is_native_legacy: false,
     source_type: "background",
+    caller_plugin: "astrbot_plugin_mem",
+    caller_display_name: "长期记忆助手",
     plugin_injected_tokens: 0,
     plugin_injected_cost_usd: null,
     currency: "CNY",
@@ -501,7 +503,7 @@ export function createDevMockBridge(): PluginBridge {
           include_background: String(params?.include_bg || "") === "1" || (String(params?.include_bg || "") !== "0" && mockState.include_background),
           stored_records_count: 223,
           background_records_count: 18,
-          plugin_version: "2.2.0",
+          plugin_version: "2.3.0",
           timezone: "Asia/Shanghai",
           last_updated: new Date().toISOString(),
           kpis: {
@@ -516,6 +518,8 @@ export function createDevMockBridge(): PluginBridge {
             cache_hit_rate: 70.88,
             avg_cost_usd: 0.00852,
             unpriced_calls: 0,
+            tool_calls: 42,
+            background_calls: 18,
           },
           prev_kpis: {
             cost_usd: 2.18,
@@ -587,18 +591,29 @@ export function createDevMockBridge(): PluginBridge {
       }
       if (endpoint === "plugins") {
         const range = (String(params?.range || "7d") as TimeRangeKey) || "7d";
-        const pluginsList = [
+        const modeRaw = String(params?.mode || "all").toLowerCase();
+        const mode = modeRaw === "injected" || modeRaw === "background" ? modeRaw : "all";
+        const allPluginsList = [
           {
             name: "astrbot_plugin_mem",
             display_name: "长期记忆助手",
-            calls: 118,
-            tokens: 118000,
-            avg_tokens: 1000,
-            cost_usd: 0.273,
-            avg_cost_usd: 0.00231,
-            pct: 14.37,
-            share_of_plugins_pct: 51.7,
-            channels: { system: 0, extra: 109000, prompt: 9000, tools: 0, history: 0 },
+            calls: mode === "background" ? 6 : mode === "injected" ? 112 : 118,
+            tokens: mode === "background" ? 18400 : mode === "injected" ? 118000 : 136400,
+            avg_tokens: 1156,
+            cost_usd: mode === "background" ? 0.032 : mode === "injected" ? 0.273 : 0.305,
+            avg_cost_usd: 0.00258,
+            pct: 15.8,
+            share_of_plugins_pct: 54.4,
+            channels:
+              mode === "background"
+                ? { system: 0, extra: 0, prompt: 0, tools: 0, history: 0 }
+                : { system: 0, extra: 109000, prompt: 9000, tools: 0, history: 0 },
+            injected_calls: 112,
+            injected_tokens: 118000,
+            injected_cost_usd: 0.273,
+            background_calls: 6,
+            background_tokens: 18400,
+            background_cost_usd: 0.032,
           },
           {
             name: "astrbot_plugin_persona_plus",
@@ -609,8 +624,14 @@ export function createDevMockBridge(): PluginBridge {
             cost_usd: 0.148,
             avg_cost_usd: 0.0018,
             pct: 7.79,
-            share_of_plugins_pct: 28.03,
+            share_of_plugins_pct: 26.4,
             channels: { system: 41000, extra: 23000, prompt: 0, tools: 0, history: 0 },
+            injected_calls: 82,
+            injected_tokens: 64000,
+            injected_cost_usd: 0.148,
+            background_calls: 0,
+            background_tokens: 0,
+            background_cost_usd: 0,
           },
           {
             name: "astrbot_plugin_websearch",
@@ -621,14 +642,32 @@ export function createDevMockBridge(): PluginBridge {
             cost_usd: 0.107,
             avg_cost_usd: 0.00315,
             pct: 5.63,
-            share_of_plugins_pct: 20.27,
+            share_of_plugins_pct: 19.2,
             channels: { system: 8000, extra: 0, prompt: 0, tools: 14000, history: 24000 },
+            injected_calls: 34,
+            injected_tokens: 46000,
+            injected_cost_usd: 0.107,
+            background_calls: 0,
+            background_tokens: 0,
+            background_cost_usd: 0,
           },
         ];
+        const pluginsList =
+          mode === "background"
+            ? allPluginsList.filter((p) => (p.background_calls ?? 0) > 0)
+            : allPluginsList;
         const reqPlugin = String(params?.plugin || "");
-        const selected = pluginsList.some((p) => p.name === reqPlugin) ? reqPlugin : pluginsList[0].name;
+        const selected = pluginsList.some((p) => p.name === reqPlugin)
+          ? reqPlugin
+          : (pluginsList[0]?.name ?? "");
+        const filteredRecords = MOCK_RECORDS.filter((r) => {
+          if (mode === "injected") return r.source_type !== "background";
+          if (mode === "background") return r.source_type === "background";
+          return true;
+        });
         const resp: PluginsResponse = {
           range,
+          mode,
           currency: mockState.currency,
           usd_to_cny: mockState.usd_to_cny,
           allocation_mode: mockState.allocation_mode,
@@ -636,10 +675,16 @@ export function createDevMockBridge(): PluginBridge {
             total_dialogue_cost_usd: 1.9,
             total_dialogue_tokens: 1145400,
             total_calls: 223,
-            plugin_total_cost_usd: 0.528,
-            plugin_total_tokens: 228000,
-            plugin_share_pct: 27.79,
+            plugin_total_cost_usd: mode === "background" ? 0.032 : mode === "injected" ? 0.528 : 0.56,
+            plugin_total_tokens: mode === "background" ? 18400 : mode === "injected" ? 228000 : 246400,
+            plugin_share_pct: mode === "background" ? 100 : 29.47,
             active_plugins_count: pluginsList.length,
+            injected_cost_usd: 0.528,
+            injected_tokens: 228000,
+            injected_calls: 192,
+            background_cost_usd: 0.032,
+            background_tokens: 18400,
+            background_calls: 6,
           },
           trend: [
             { bucket: "12-03", label: "12-03", total_dialogue_cost_usd: 0.22, total_plugin_cost_usd: 0.058, total_plugin_tokens: 25000, selected_plugin_cost_usd: 0.031, selected_plugin_tokens: 13400, calls: 26 },
@@ -651,7 +696,7 @@ export function createDevMockBridge(): PluginBridge {
           plugins: pluginsList,
           selected_plugin: selected,
           records: {
-            items: MOCK_RECORDS.map((r) => ({
+            items: filteredRecords.map((r) => ({
               id: r.id,
               created_at: r.created_at,
               umo: r.umo,
@@ -660,13 +705,18 @@ export function createDevMockBridge(): PluginBridge {
               prompt_preview: r.prompt_preview,
               turn_total_tokens: r.total_tokens,
               turn_cost_usd: r.cost_usd,
-              plugin_tokens: r.plugin_injected_tokens,
-              plugin_cost_usd: r.plugin_injected_cost_usd,
-              plugin_pct_of_turn: 17.5,
-              channels: { system: 320, extra: 1120, prompt: 80, tools: 0, history: 140 },
+              plugin_tokens: r.source_type === "background" ? r.total_tokens : r.plugin_injected_tokens,
+              plugin_cost_usd: r.source_type === "background" ? r.cost_usd : r.plugin_injected_cost_usd,
+              plugin_pct_of_turn: r.source_type === "background" ? 100 : 17.5,
+              channels:
+                r.source_type === "background"
+                  ? { system: 0, extra: 0, prompt: 0, tools: 0, history: 0 }
+                  : { system: 320, extra: 1120, prompt: 80, tools: 0, history: 140 },
+              call_kind: r.source_type === "background" ? "background" : "injected",
+              source_type: r.source_type || "chat",
               matched_period: r.matched_period,
             })),
-            total: MOCK_RECORDS.length,
+            total: filteredRecords.length,
             page: 1,
             page_size: 20,
           },
@@ -676,15 +726,19 @@ export function createDevMockBridge(): PluginBridge {
       if (endpoint === "records") {
         const modelFilter = String(params?.model || "");
         const umoFilter = String(params?.umo || "");
+        const sourceFilter = String(params?.source_type || "");
         const q = String(params?.q || "").toLowerCase();
         const incBg =
+          sourceFilter === "background" ||
           String(params?.include_bg || "") === "1" ||
           (String(params?.include_bg || "") !== "0" && mockState.include_background);
         const filtered = MOCK_RECORDS.filter((r) => {
-          if (!incBg && r.source_type === "background") return false;
+          const st = r.source_type || "chat";
+          if (sourceFilter && st !== sourceFilter) return false;
+          if (!sourceFilter && !incBg && st === "background") return false;
           if (modelFilter && r.model !== modelFilter) return false;
           if (umoFilter && r.umo !== umoFilter) return false;
-          if (q && !`${r.model} ${r.prompt_preview} ${r.session_label}`.toLowerCase().includes(q)) {
+          if (q && !`${r.model} ${r.prompt_preview} ${r.session_label} ${r.caller_display_name || ""}`.toLowerCase().includes(q)) {
             return false;
           }
           return true;
@@ -710,10 +764,18 @@ export function createDevMockBridge(): PluginBridge {
       if (endpoint === "records/export") {
         const modelFilter = String(params?.model || "");
         const umoFilter = String(params?.umo || "");
+        const sourceFilter = String(params?.source_type || "");
         const q = String(params?.q || "").toLowerCase();
+        const incBg =
+          sourceFilter === "background" ||
+          String(params?.include_bg || "") === "1" ||
+          (String(params?.include_bg || "") !== "0" && mockState.include_background);
         const curr = String(params?.currency || mockState.currency).toUpperCase() === "USD" ? "USD" : "CNY";
         const mul = curr === "CNY" ? mockState.usd_to_cny : 1;
         const filtered = MOCK_RECORDS.filter((r) => {
+          const st = r.source_type || "chat";
+          if (sourceFilter && st !== sourceFilter) return false;
+          if (!sourceFilter && !incBg && st === "background") return false;
           if (modelFilter && r.model !== modelFilter) return false;
           if (umoFilter && r.umo !== umoFilter) return false;
           if (q && !`${r.model} ${r.prompt_preview} ${r.session_label}`.toLowerCase().includes(q)) {

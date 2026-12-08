@@ -15,6 +15,7 @@ import {
   BREAKDOWN_META_MAP,
   type CurrencyCode,
   type RecordsResponse,
+  type SourceTypeFilter,
 } from "../lib/types";
 
 interface RecordsViewProps {
@@ -24,10 +25,12 @@ interface RecordsViewProps {
   usdToCny: number;
   modelFilter: string;
   umoFilter: string;
+  sourceTypeFilter: SourceTypeFilter;
   searchQuery: string;
   page: number;
   onModelFilterChange: (m: string) => void;
   onUmoFilterChange: (u: string) => void;
+  onSourceTypeFilterChange: (s: SourceTypeFilter) => void;
   onSearchChange: (q: string) => void;
   onClearFilters: () => void;
   onPageChange: (p: number) => void;
@@ -44,10 +47,12 @@ export function RecordsView({
   usdToCny,
   modelFilter,
   umoFilter,
+  sourceTypeFilter,
   searchQuery,
   page,
   onModelFilterChange,
   onUmoFilterChange,
+  onSourceTypeFilterChange,
   onSearchChange,
   onClearFilters,
   onPageChange,
@@ -64,7 +69,7 @@ export function RecordsView({
   const total = data?.total ?? 0;
   const pageSize = data?.page_size ?? 25;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const hasFilters = Boolean(modelFilter || umoFilter || searchQuery);
+  const hasFilters = Boolean(modelFilter || umoFilter || sourceTypeFilter || searchQuery);
   const storedCount = data?.stored_records_count ?? total;
   const retainDays = data?.retain_days ?? 60;
 
@@ -131,6 +136,17 @@ export function RecordsView({
                 {s.label}
               </option>
             ))}
+          </select>
+
+          <select
+            value={sourceTypeFilter}
+            onChange={(e) => onSourceTypeFilterChange(e.target.value as SourceTypeFilter)}
+            className="h-8 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          >
+            <option value="">全部类型</option>
+            <option value="chat">仅最终对话</option>
+            <option value="chat_tool">仅工具轮次</option>
+            <option value="background">仅后台调用</option>
           </select>
 
           {hasFilters && (
@@ -274,7 +290,9 @@ export function RecordsView({
                       {row.source_type === "background" && (
                         <div className="mt-1">
                           <span className="inline-block rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
-                            后台调用
+                            {row.caller_display_name
+                              ? `后台 · ${row.caller_display_name}`
+                              : "后台调用"}
                           </span>
                         </div>
                       )}
@@ -406,7 +424,9 @@ export function RecordsView({
                       )}
                       {row.source_type === "background" && (
                         <span className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
-                          后台调用
+                          {row.caller_display_name
+                            ? `后台 · ${row.caller_display_name}`
+                            : "后台调用"}
                         </span>
                       )}
                       {row.matched_period && (
