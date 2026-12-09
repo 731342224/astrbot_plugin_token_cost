@@ -168,7 +168,13 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                     summary["global_breakdown"]["dimensions"]["plugin_injected"]["tokens"], 0
                 )
                 self.assertEqual(len(summary["models"]), 2)
-                self.assertEqual(len(summary["sessions"]), 2)
+                # Background calls must be excluded from sessions and merged into plugin leaderboard
+                self.assertEqual(len(summary["sessions"]), 1)
+                self.assertAlmostEqual(summary["sessions"][0]["share_pct"], 100.0, places=2)
+                by_plug_sum = summary["global_breakdown"]["plugin_injected_by_plugin"]
+                mem_entry = next(p for p in by_plug_sum if p["name"] == "astrbot_plugin_mem")
+                self.assertEqual(mem_entry["background_calls"], 1)
+                self.assertEqual(mem_entry["background_tokens"], 1300)
 
                 # Test aggregate_plugins across all / injected / background modes
                 plugins_all = aggregate_plugins(with_bg, pricing_cfg, mode="all")

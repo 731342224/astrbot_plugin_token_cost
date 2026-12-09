@@ -397,6 +397,20 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary_bg["data"]["kpis"]["calls"], 3)
                 self.assertEqual(summary_bg["data"]["kpis"]["background_calls"], 1)
                 self.assertEqual(summary_bg["data"]["global_breakdown"]["attributed_calls"], 2)
+                self.assertEqual(len(summary_bg["data"]["sessions"]), 1)
+                self.assertEqual(
+                    summary_bg["data"]["sessions"][0]["umo"], "aiocqhttp:GroupMessage:123456"
+                )
+                diary_entry = next(
+                    (
+                        p
+                        for p in summary_bg["data"]["global_breakdown"]["plugin_injected_by_plugin"]
+                        if p["name"] == "astrbot_plugin_diary"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(diary_entry)
+                self.assertEqual(diary_entry["background_calls"], 1)
 
                 # Test Web API /plugins endpoint (mode=all includes injected 2 steps + diary background call)
                 stub_web.request = SimpleNamespace(

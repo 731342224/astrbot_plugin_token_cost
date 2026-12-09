@@ -444,7 +444,11 @@ export function PluginsView({
                             {p.display_name || p.name}
                           </span>
                         </div>
-                        {p.name && p.name !== p.display_name && p.name !== "__other__" && (
+                        {p.name &&
+                          p.name !== p.display_name &&
+                          p.name !== "__other__" &&
+                          p.name !== "__unknown_bg__" &&
+                          p.name !== "__astrbot_core__" && (
                           <div className="mt-0.5 truncate pl-5 font-mono text-[10px] text-[var(--text-muted)]">
                             {p.name}
                           </div>

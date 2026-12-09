@@ -34,9 +34,12 @@ export function OverviewView({
 
   const hasComparison = data.range !== "all";
   const pluginInjectedList = data.global_breakdown.plugin_injected_by_plugin ?? [];
-  const maxPluginTokens = Math.max(
-    1,
-    ...pluginInjectedList.map((item) => item.tokens || 0),
+  const hasBgInLeaderboard = pluginInjectedList.some((p) => (p.background_calls ?? 0) > 0);
+  const maxPluginMetric = Math.max(
+    1e-9,
+    ...pluginInjectedList.map((item) =>
+      item.cost_usd !== null && item.cost_usd > 0 ? item.cost_usd : item.tokens || 0,
+    ),
   );
 
   return (
@@ -198,10 +201,12 @@ export function OverviewView({
             </div>
             <div>
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                插件注入花费 Top 榜
+                {hasBgInLeaderboard ? "插件花费 Top 榜" : "插件注入花费 Top 榜"}
               </h3>
               <p className="text-xs text-[var(--text-muted)]">
-                点击任意插件查看它在全部对话中的每次注入细分
+                {hasBgInLeaderboard
+                  ? "点击任意插件查看它在对话注入与后台调用中的细分"
+                  : "点击任意插件查看它在全部对话中的每次注入细分"}
               </p>
             </div>
           </div>
@@ -217,10 +222,9 @@ export function OverviewView({
         ) : (
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
             {pluginInjectedList.map((plug, idx) => {
-              const barPct = Math.min(
-                100,
-                Math.max((plug.tokens / maxPluginTokens) * 100, 3),
-              );
+              const metric =
+                plug.cost_usd !== null && plug.cost_usd > 0 ? plug.cost_usd : plug.tokens || 0;
+              const barPct = Math.min(100, Math.max((metric / maxPluginMetric) * 100, 3));
               const channels = [
                 { label: "Extra", val: plug.channels?.extra ?? 0 },
                 { label: "System", val: plug.channels?.system ?? 0 },
@@ -228,6 +232,8 @@ export function OverviewView({
                 { label: "工具", val: plug.channels?.tools ?? 0 },
                 { label: "历史", val: plug.channels?.history ?? 0 },
               ].filter((c) => c.val > 0);
+              const bgCalls = plug.background_calls ?? 0;
+              const bgTokens = plug.background_tokens ?? 0;
               return (
                 <button
                   key={`${plug.name}-${idx}`}
@@ -267,7 +273,7 @@ export function OverviewView({
                       {formatTokens(plug.tokens)} tok
                     </span>
                   </div>
-                  {channels.length > 0 && (
+                  {(channels.length > 0 || bgCalls > 0) && (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       {channels.map((c) => (
                         <span
@@ -277,6 +283,11 @@ export function OverviewView({
                           {c.label} {formatTokens(c.val)}
                         </span>
                       ))}
+                      {bgCalls > 0 && (
+                        <span className="rounded border border-purple-500/20 bg-purple-500/10 px-1.5 py-0.5 text-[10px] text-purple-700 dark:text-purple-300 tabular-nums">
+                          后台直调 {bgCalls}次 · {formatTokens(bgTokens)}
+                        </span>
+                      )}
                     </div>
                   )}
                 </button>

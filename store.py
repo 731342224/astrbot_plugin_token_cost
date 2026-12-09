@@ -628,24 +628,49 @@ def aggregate_summary(
         mm["cost_usd"] += c_usd
         mm["cache_savings_usd"] += enriched["cache_savings_usd"]
 
-        # Session aggregation
-        umo_key = enriched["umo"] or "unknown"
-        sm = session_map.setdefault(
-            umo_key,
-            {
-                "umo": umo_key,
-                "label": enriched["session_label"],
-                "calls": 0,
-                "total_tokens": 0,
-                "cost_usd": 0.0,
-                "plugin_injected_tokens": 0,
-            },
-        )
-        sm["calls"] += 1
-        sm["total_tokens"] += enriched["total_tokens"]
-        sm["cost_usd"] += c_usd
-        if enriched["has_attribution"]:
-            sm["plugin_injected_tokens"] += enriched["breakdown"]["plugin_injected"]["tokens"]
+        # Session aggregation (exclude background plugin calls so plugins never appear as chat sessions)
+        if enriched["source_type"] != "background":
+            umo_key = enriched["umo"] or "unknown"
+            sm = session_map.setdefault(
+                umo_key,
+                {
+                    "umo": umo_key,
+                    "label": enriched["session_label"],
+                    "calls": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                    "plugin_injected_tokens": 0,
+                },
+            )
+            sm["calls"] += 1
+            sm["total_tokens"] += enriched["total_tokens"]
+            sm["cost_usd"] += c_usd
+            if enriched["has_attribution"]:
+                sm["plugin_injected_tokens"] += enriched["breakdown"]["plugin_injected"]["tokens"]
+
+        if enriched["source_type"] == "background":
+            pname = str(enriched.get("caller_plugin") or "").strip() or "__unknown_bg__"
+            pdisp = str(enriched.get("caller_display_name") or "").strip() or (
+                "未知后台调用" if pname == "__unknown_bg__" else pname
+            )
+            acc = by_plugin_totals.setdefault(
+                pname,
+                {
+                    "name": pname,
+                    "display_name": pdisp,
+                    "tokens": 0,
+                    "cost_usd": 0.0,
+                    "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
+                    "background_calls": 0,
+                    "background_tokens": 0,
+                },
+            )
+            if acc["display_name"] == pname and pdisp and pdisp != pname:
+                acc["display_name"] = pdisp
+            acc["tokens"] += int(enriched["total_tokens"] or 0)
+            acc["cost_usd"] += c_usd
+            acc["background_calls"] += 1
+            acc["background_tokens"] += int(enriched["total_tokens"] or 0)
 
         # Global 9-dimension breakdown (for attributed rows, plus output for all rows)
         if enriched["has_attribution"]:
@@ -664,16 +689,21 @@ def aggregate_summary(
                 pname = str(pitem.get("name") or "")
                 if not pname:
                     continue
+                pdisp = str(pitem.get("display_name") or pname).strip() or pname
                 acc = by_plugin_totals.setdefault(
                     pname,
                     {
                         "name": pname,
-                        "display_name": str(pitem.get("display_name") or pname),
+                        "display_name": pdisp,
                         "tokens": 0,
                         "cost_usd": 0.0,
                         "channels": {ch: 0 for ch in PLUGIN_CHANNELS},
+                        "background_calls": 0,
+                        "background_tokens": 0,
                     },
                 )
+                if acc["display_name"] == pname and pdisp and pdisp != pname:
+                    acc["display_name"] = pdisp
                 acc["tokens"] += int(pitem.get("tokens", 0) or 0)
                 acc["cost_usd"] += float(pitem.get("cost_usd") or 0.0)
                 ch_map = pitem.get("channels") or {}
@@ -693,10 +723,17 @@ def aggregate_summary(
         m_in = m["input_other"] + m["input_cached"] + m["cache_creation"]
         m["cache_hit_rate"] = round((m["input_cached"] / m_in * 100.0) if m_in > 0 else 0.0, 2)
 
+    sessions_total_cost = sum(s["cost_usd"] for s in session_map.values())
+    sessions_total_tokens = sum(s["total_tokens"] for s in session_map.values())
     sessions = sorted(session_map.values(), key=lambda x: (x["cost_usd"], x["total_tokens"]), reverse=True)[:15]
     for s in sessions:
         s["cost_usd"] = round(s["cost_usd"], 6)
-        s["share_pct"] = round((s["cost_usd"] / total_cost * 100.0) if total_cost > 0 else 0.0, 2)
+        s["share_pct"] = round(
+            (s["cost_usd"] / sessions_total_cost * 100.0)
+            if sessions_total_cost > 0
+            else ((s["total_tokens"] / sessions_total_tokens * 100.0) if sessions_total_tokens > 0 else 0.0),
+            2,
+        )
 
     global_bd: dict[str, Any] = {}
     for dim in ALL_DIMENSIONS:
@@ -723,12 +760,14 @@ def aggregate_summary(
             "pct": round(pct, 2),
         }
 
+    pct_cost_denom = total_cost if kpis.get("background_calls", 0) > 0 else attributed_cost
+    pct_tok_denom = kpis["total_tokens"] if kpis.get("background_calls", 0) > 0 else attributed_tokens
     global_by_plugin: list[dict[str, Any]] = []
-    for pacc in sorted(by_plugin_totals.values(), key=lambda x: x["tokens"], reverse=True):
+    for pacc in sorted(by_plugin_totals.values(), key=lambda x: (x["cost_usd"], x["tokens"]), reverse=True):
         tok = pacc["tokens"]
         c = pacc["cost_usd"]
-        pct = (c / attributed_cost * 100.0) if attributed_cost > 0 else (
-            (tok / attributed_tokens * 100.0) if attributed_tokens > 0 else 0.0
+        pct = (c / pct_cost_denom * 100.0) if pct_cost_denom > 0 else (
+            (tok / pct_tok_denom * 100.0) if pct_tok_denom > 0 else 0.0
         )
         global_by_plugin.append(
             {
@@ -738,6 +777,8 @@ def aggregate_summary(
                 "cost_usd": round(c, 6),
                 "pct": round(pct, 2),
                 "channels": pacc["channels"],
+                "background_calls": pacc.get("background_calls", 0),
+                "background_tokens": pacc.get("background_tokens", 0),
             }
         )
 

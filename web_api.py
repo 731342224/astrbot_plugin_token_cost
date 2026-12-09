@@ -347,6 +347,8 @@ class TokenCostWebApi:
             )
             session_map: dict[str, str] = {}
             for r in all_window_rows:
+                if str(r.get("source_type") or "chat") == "background":
+                    continue
                 u = str(r.get("umo") or "")
                 if u and u not in session_map:
                     session_map[u] = str(r.get("session_label") or u)

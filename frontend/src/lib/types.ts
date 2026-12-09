@@ -183,6 +183,8 @@ export interface PluginInjectionEntry {
   cost_usd: number | null;
   pct: number;
   channels: PluginChannels;
+  background_calls?: number;
+  background_tokens?: number;
 }
 
 export interface PluginSummaryStat {
