@@ -212,6 +212,7 @@ class PricingTests(unittest.TestCase):
                     "record_prompt_preview": False,
                     "allocation_mode": "proportional",
                     "include_background": True,
+                    "hidden_models": ["  Old-Model ", "old-model", "test-model"],
                     "custom_pricing": {
                         "My-Model": {
                             "input": 1.5,
@@ -244,6 +245,7 @@ class PricingTests(unittest.TestCase):
             self.assertFalse(loaded["record_prompt_preview"])
             self.assertEqual(loaded["allocation_mode"], "proportional")
             self.assertTrue(loaded["include_background"])
+            self.assertEqual(loaded["hidden_models"], ["old-model", "test-model"])
             self.assertIn("my-model", loaded["custom_pricing"])
             self.assertEqual(len(loaded["custom_pricing"]["my-model"]["periods"]), 1)
             self.assertEqual(loaded["custom_pricing"]["my-model"]["periods"][0]["multiplier"], 0.0)

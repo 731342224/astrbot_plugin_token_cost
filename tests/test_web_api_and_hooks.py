@@ -250,11 +250,12 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
             plugin = Main(ctx, {"currency": "CNY", "usd_to_cny": 7.2, "retain_days": 30})
             await plugin.initialize()
             try:
-                # Verify 7 routes registered with plugin prefix and static export/clear before <record_id>
-                self.assertEqual(len(ctx.routes), 7)
+                # Verify 8 routes registered with plugin prefix and static export/clear before <record_id>
+                self.assertEqual(len(ctx.routes), 8)
                 self.assertTrue(all(r[0].startswith("/astrbot_plugin_token_cost/") for r in ctx.routes))
                 paths = [r[0] for r in ctx.routes]
                 self.assertIn("/astrbot_plugin_token_cost/plugins", paths)
+                self.assertIn("/astrbot_plugin_token_cost/models/delete", paths)
                 self.assertLess(
                     paths.index("/astrbot_plugin_token_cost/records/export"),
                     paths.index("/astrbot_plugin_token_cost/records/<record_id>"),
@@ -369,7 +370,7 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={"range": "today"}, method="GET")
                 summary_res = await plugin.web_api.api_summary()
                 self.assertTrue(summary_res["success"])
-                self.assertEqual(summary_res["data"]["plugin_version"], "2.3.0")
+                self.assertEqual(summary_res["data"]["plugin_version"], "2.4.0")
                 self.assertEqual(summary_res["data"]["kpis"]["calls"], 2)
                 self.assertEqual(summary_res["data"]["kpis"]["tool_calls"], 1)
                 self.assertEqual(summary_res["data"]["background_records_count"], 1)
@@ -543,6 +544,9 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                     get_res["data"]["custom_pricing"]["deepseek-flash"]["cache_creation"], 1.25
                 )
                 self.assertIn("claude-sonnet-4.6", get_res["data"]["observed_models"])
+                self.assertEqual(get_res["data"]["hidden_models"], [])
+                self.assertEqual(get_res["data"]["model_record_counts"].get("claude-sonnet-4.6"), 2)
+                self.assertEqual(get_res["data"]["model_record_counts"].get("deepseek-chat"), 1)
                 configured_names = {m["model"] for m in get_res["data"]["configured_models"]}
                 self.assertEqual(configured_names, {"deepseek-flash", "mimo-v2.6-pro"})
 
@@ -578,6 +582,67 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(plugins_priced["success"])
                 self.assertGreater(plugins_priced["data"]["trend"][0]["total_plugin_cost_usd"], 0)
 
+                # Test POST /models/delete: hide keeps pricing, restore unhides, delete removes pricing & optional records
+                async def _hide_ds(default=None):
+                    return {"model": "deepseek-flash", "action": "hide"}
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_hide_ds)
+                hide_res = await plugin.web_api.api_delete_model()
+                self.assertTrue(hide_res["success"])
+                self.assertIn("deepseek-flash", hide_res["data"]["hidden_models"])
+                self.assertIn("deepseek-flash", plugin.get_pricing_config()["custom_pricing"])
+
+                async def _restore_ds(default=None):
+                    return {"model": "deepseek-flash", "action": "restore"}
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_restore_ds)
+                restore_res = await plugin.web_api.api_delete_model()
+                self.assertTrue(restore_res["success"])
+                self.assertNotIn("deepseek-flash", restore_res["data"]["hidden_models"])
+
+                async def _del_cs_no_confirm(default=None):
+                    return {
+                        "model": "claude-sonnet-4.6",
+                        "action": "delete",
+                        "delete_records": True,
+                        "confirm": False,
+                    }
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_del_cs_no_confirm)
+                del_fail = await plugin.web_api.api_delete_model()
+                self.assertFalse(del_fail["success"])
+
+                async def _del_cs_keep_records(default=None):
+                    return {
+                        "model": "claude-sonnet-4.6",
+                        "action": "delete",
+                        "delete_records": False,
+                        "confirm": True,
+                    }
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_del_cs_keep_records)
+                del_keep = await plugin.web_api.api_delete_model()
+                self.assertTrue(del_keep["success"])
+                self.assertEqual(del_keep["data"]["deleted_records"], 0)
+                self.assertNotIn("claude-sonnet-4.6", plugin.get_pricing_config()["custom_pricing"])
+                self.assertIn("claude-sonnet-4.6", del_keep["data"]["hidden_models"])
+                self.assertEqual(await plugin.store.count_records(), 3)
+
+                async def _del_bg_with_records(default=None):
+                    return {
+                        "model": "deepseek-chat",
+                        "action": "delete",
+                        "delete_records": True,
+                        "confirm": True,
+                    }
+
+                stub_web.request = SimpleNamespace(query={}, method="POST", json=_del_bg_with_records)
+                del_bg = await plugin.web_api.api_delete_model()
+                self.assertTrue(del_bg["success"])
+                self.assertEqual(del_bg["data"]["deleted_records"], 1)
+                self.assertNotIn("deepseek-chat", del_bg["data"]["hidden_models"])
+                self.assertEqual(await plugin.store.count_records(), 2)
+
                 # Clear records requires confirm=True
                 async def _clear_no_confirm(default=None):
                     return {"confirm": False}
@@ -585,7 +650,7 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={}, method="POST", json=_clear_no_confirm)
                 clear_fail = await plugin.web_api.api_clear_records()
                 self.assertFalse(clear_fail["success"])
-                self.assertEqual(await plugin.store.count_records(), 3)
+                self.assertEqual(await plugin.store.count_records(), 2)
 
                 async def _clear_confirmed(default=None):
                     return {"confirm": True}
@@ -593,7 +658,7 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={}, method="POST", json=_clear_confirmed)
                 clear_ok = await plugin.web_api.api_clear_records()
                 self.assertTrue(clear_ok["success"])
-                self.assertEqual(clear_ok["data"]["deleted"], 3)
+                self.assertEqual(clear_ok["data"]["deleted"], 2)
                 self.assertEqual(await plugin.store.count_records(), 0)
             finally:
                 await plugin.terminate()

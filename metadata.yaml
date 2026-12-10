@@ -2,7 +2,7 @@ name: astrbot_plugin_token_cost
 display_name: Token 花费面板
 desc: 轻量级 Token 花费统计与全链路对话构成拆解可视化面板，适配最新 AstrBot
 short_desc: 轻量 Token 花费与构成面板
-version: 2.3.0
+version: 2.4.0
 author: hilbe
 repo: "https://github.com/731342224/astrbot_plugin_token_cost"
 astrbot_version: ">=4.25.5"

@@ -1,8 +1,10 @@
-import { Check, Clock, Plus, Save, Search, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, Clock, EyeOff, Plus, RotateCcw, Save, Search, Trash2, X } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import type {
   AllocationMode,
   CurrencyCode,
+  ModelActionPayload,
+  ModelActionResult,
   PriceRule,
   PricingResponse,
   TimePricingPeriod,
@@ -17,8 +19,10 @@ interface PricingViewProps {
     record_prompt_preview: boolean;
     allocation_mode: AllocationMode;
     include_background: boolean;
+    hidden_models?: string[];
     custom_pricing: Record<string, PriceRule>;
   }) => Promise<void>;
+  onModelAction: (payload: ModelActionPayload) => Promise<ModelActionResult>;
 }
 
 interface DraftPeriod {
@@ -50,6 +54,8 @@ interface DisplayRow {
   supplier: string;
   observed: boolean;
   priced: boolean;
+  persisted: boolean;
+  recordCount: number;
   draft: DraftRule;
 }
 
@@ -114,7 +120,7 @@ function parseNonNeg(raw: string, fallback = 0): number {
   return Number.isFinite(num) && num >= 0 ? num : fallback;
 }
 
-export function PricingView({ data, onSave }: PricingViewProps) {
+export function PricingView({ data, onSave, onModelAction }: PricingViewProps) {
   const [currency, setCurrency] = useState<CurrencyCode>("CNY");
   const [rateStr, setRateStr] = useState("7.2");
   const [retainStr, setRetainStr] = useState("60");
@@ -128,6 +134,11 @@ export function PricingView({ data, onSave }: PricingViewProps) {
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [showHiddenPanel, setShowHiddenPanel] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<DisplayRow | null>(null);
+  const [deleteAction, setDeleteAction] = useState<"hide" | "delete">("hide");
+  const [alsoDeleteRecords, setAlsoDeleteRecords] = useState(false);
+  const [acting, setActing] = useState(false);
 
   useEffect(() => {
     if (!data) return;
@@ -145,8 +156,14 @@ export function PricingView({ data, onSave }: PricingViewProps) {
     setIsDirty(false);
   }, [data]);
 
+  const hiddenModels = useMemo(
+    () => (data?.hidden_models || []).map((m) => String(m || "").trim().toLowerCase()).filter(Boolean),
+    [data],
+  );
+
   const rows: DisplayRow[] = useMemo(() => {
     if (!data) return [];
+    const hiddenSet = new Set(hiddenModels);
     const configuredMap = new Map<string, string>();
     for (const c of data.configured_models || []) {
       const k = String(c.model || "").trim().toLowerCase();
@@ -157,6 +174,10 @@ export function PricingView({ data, onSave }: PricingViewProps) {
     const observedSet = new Set(
       (data.observed_models || []).map((m) => String(m || "").trim().toLowerCase()),
     );
+    const persistedSet = new Set(
+      Object.keys(data.custom_pricing || {}).map((k) => k.trim().toLowerCase()),
+    );
+    const recordCounts = data.model_record_counts || {};
 
     const keys = new Set<string>([
       ...Array.from(configuredMap.keys()),
@@ -167,7 +188,7 @@ export function PricingView({ data, onSave }: PricingViewProps) {
     const q = search.trim().toLowerCase();
     const list: DisplayRow[] = [];
     for (const k of keys) {
-      if (!k) continue;
+      if (!k || hiddenSet.has(k)) continue;
       if (q && !k.includes(q)) continue;
       const existing = draftMap[k];
       const hasValues = Boolean(
@@ -184,6 +205,8 @@ export function PricingView({ data, onSave }: PricingViewProps) {
         supplier: configuredMap.get(k) || "",
         observed: observedSet.has(k),
         priced: hasValues,
+        persisted: persistedSet.has(k),
+        recordCount: Number(recordCounts[k] ?? 0),
         draft: existing ?? {
           input: "",
           input_cached: "",
@@ -201,7 +224,18 @@ export function PricingView({ data, onSave }: PricingViewProps) {
       if (a.priced !== b.priced) return a.priced ? 1 : -1;
       return a.model.localeCompare(b.model);
     });
-  }, [data, draftMap, search, currency]);
+  }, [data, draftMap, hiddenModels, search, currency]);
+
+  useEffect(() => {
+    if (!deleteTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !acting) {
+        setDeleteTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [deleteTarget, acting]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -317,9 +351,76 @@ export function PricingView({ data, onSave }: PricingViewProps) {
     setIsDirty(true);
   };
 
-  const handleAddModel = () => {
+  const handleRequestRemove = (row: DisplayRow) => {
+    if (!row.configured && !row.observed && !row.persisted) {
+      clearModelRule(row.model);
+      return;
+    }
+    setDeleteTarget(row);
+    setDeleteAction("hide");
+    setAlsoDeleteRecords(false);
+  };
+
+  const handleConfirmModelAction = async () => {
+    if (!deleteTarget || acting) return;
+    const targetModel = deleteTarget.model;
+    const action = deleteAction;
+    const delRec = action === "delete" && alsoDeleteRecords;
+    setActing(true);
+    try {
+      const res = await onModelAction({
+        model: targetModel,
+        action,
+        delete_records: delRec,
+        confirm: true,
+      });
+      if (expandedModel === targetModel) setExpandedModel(null);
+      if (action === "delete") {
+        setDraftMap((prev) => {
+          const copy = { ...prev };
+          delete copy[targetModel];
+          return copy;
+        });
+      }
+      setDeleteTarget(null);
+      if (action === "hide") {
+        showToast(`已隐藏模型 ${targetModel}（单价与历史记录已保留）`);
+      } else if (res.deleted_records > 0) {
+        showToast(`已删除 ${targetModel} 单价并清理 ${res.deleted_records} 条消费记录`);
+      } else {
+        showToast(`已删除 ${targetModel} 的单价配置`);
+      }
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleRestoreModel = async (model: string) => {
+    if (acting) return;
+    setActing(true);
+    try {
+      await onModelAction({ model, action: "restore" });
+      showToast(`已恢复显示模型 ${model}`);
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const handleAddModel = async () => {
     const key = newModel.trim().toLowerCase();
     if (!key) return;
+    if (hiddenModels.includes(key)) {
+      setActing(true);
+      try {
+        await onModelAction({ model: key, action: "restore" });
+        showToast(`已恢复显示模型 ${key}`);
+      } finally {
+        setActing(false);
+      }
+      setNewModel("");
+      setSearch(key);
+      return;
+    }
     if (!draftMap[key]) {
       setDraftMap((prev) => ({
         ...prev,
@@ -840,6 +941,22 @@ export function PricingView({ data, onSave }: PricingViewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {hiddenModels.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowHiddenPanel((v) => !v)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                  showHiddenPanel
+                    ? "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300"
+                    : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+                title="查看或恢复已从列表中隐藏的模型"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+                <span>已隐藏 {hiddenModels.length} 个</span>
+              </button>
+            )}
+
             <div className="relative w-44">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
@@ -868,6 +985,43 @@ export function PricingView({ data, onSave }: PricingViewProps) {
             </button>
           </div>
         </div>
+
+        {/* Hidden Models Recovery Drawer/Bar */}
+        {showHiddenPanel && hiddenModels.length > 0 && (
+          <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-4 py-3">
+            <div className="mb-2 flex items-center justify-between text-[11px]">
+              <span className="font-medium text-[var(--text-secondary)]">
+                已隐藏的模型（保留历史单价与账单，点击可随时恢复显示）
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowHiddenPanel(false)}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                收起
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {hiddenModels.map((hm) => (
+                <div
+                  key={hm}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
+                >
+                  <span className="font-mono text-[var(--text-primary)]">{hm}</span>
+                  <button
+                    type="button"
+                    disabled={acting}
+                    onClick={() => handleRestoreModel(hm)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-blue-600 hover:bg-blue-500/10 disabled:opacity-50 dark:text-blue-400"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    恢复显示
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Desktop Table */}
         <div className="hidden lg:block overflow-x-auto">
@@ -995,16 +1149,14 @@ export function PricingView({ data, onSave }: PricingViewProps) {
                               分时价格{d.periods.length > 0 ? ` (${d.periods.length})` : ""}
                             </button>
 
-                            {r.priced && (
-                              <button
-                                type="button"
-                                onClick={() => clearModelRule(r.model)}
-                                title="清除单价配置"
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleRequestRemove(r)}
+                              title="隐藏或删除此模型"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -1129,16 +1281,14 @@ export function PricingView({ data, onSave }: PricingViewProps) {
                       分时价格{d.periods.length > 0 ? ` (${d.periods.length})` : ""}
                     </button>
 
-                    {r.priced && (
-                      <button
-                        type="button"
-                        onClick={() => clearModelRule(r.model)}
-                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        清除单价
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRequestRemove(r)}
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      隐藏 / 删除
+                    </button>
                   </div>
 
                   {isOpen && (
@@ -1169,6 +1319,158 @@ export function PricingView({ data, onSave }: PricingViewProps) {
             <Save className="h-3 w-3" />
             {saving ? "保存中…" : "立即保存"}
           </button>
+        </div>
+      )}
+
+      {/* Delete / Hide Model Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/45 backdrop-blur-[1px]"
+            onClick={() => !acting && setDeleteTarget(null)}
+          />
+          <div className="relative z-10 w-full max-w-md rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h4 className="text-sm font-semibold text-[var(--text-primary)]">
+                  移出 / 删除模型
+                </h4>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                  <span className="break-all font-mono text-xs font-medium text-[var(--text-primary)]">
+                    {deleteTarget.model}
+                  </span>
+                  {deleteTarget.configured && (
+                    <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                      AstrBot 已配置
+                    </span>
+                  )}
+                  {deleteTarget.recordCount > 0 && (
+                    <span className="rounded bg-blue-500/10 px-1.5 py-0.5 text-[10px] text-blue-600 dark:text-blue-400 tabular-nums">
+                      已有 {deleteTarget.recordCount} 条记录
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={acting}
+                onClick={() => setDeleteTarget(null)}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <p className="mt-2 text-[11px] text-[var(--text-muted)]">
+              本操作仅作用于本插件统计面板，不会修改 AstrBot 主程序中的 Provider 模型配置。
+            </p>
+
+            <div className="mt-3.5 space-y-2.5">
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition-colors ${
+                  deleteAction === "hide"
+                    ? "border-blue-500/50 bg-blue-500/[0.06]"
+                    : "border-[var(--border-hairline)] hover:bg-[var(--bg-hover)]/60"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="modelDeleteAction"
+                  checked={deleteAction === "hide"}
+                  onChange={() => {
+                    setDeleteAction("hide");
+                    setAlsoDeleteRecords(false);
+                  }}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div className="text-xs">
+                  <div className="font-medium text-[var(--text-primary)]">
+                    仅从列表隐藏（推荐）
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    从单价列表移出，保留已有单价与历史消费记录，历史账单金额不受影响，随时可从「已隐藏」恢复。
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition-colors ${
+                  deleteAction === "delete"
+                    ? "border-rose-500/50 bg-rose-500/[0.05]"
+                    : "border-[var(--border-hairline)] hover:bg-[var(--bg-hover)]/60"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="modelDeleteAction"
+                  checked={deleteAction === "delete"}
+                  onChange={() => setDeleteAction("delete")}
+                  className="mt-0.5 accent-rose-600"
+                />
+                <div className="flex-1 text-xs">
+                  <div className="font-medium text-[var(--text-primary)]">
+                    删除单价配置
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                    清除该模型的单价与分时规则（若仍在 AstrBot 配置中或保留了记录，将同步从列表隐藏）。
+                  </div>
+                </div>
+              </label>
+
+              {deleteAction === "delete" && deleteTarget.recordCount > 0 && (
+                <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 p-3">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={alsoDeleteRecords}
+                      onChange={(e) => setAlsoDeleteRecords(e.target.checked)}
+                      className="rounded accent-rose-600"
+                    />
+                    <span className="font-medium text-rose-600 dark:text-rose-400">
+                      同时删除该模型的 {deleteTarget.recordCount} 条历史消费记录（不可恢复）
+                    </span>
+                  </label>
+                  {!alsoDeleteRecords && (
+                    <div className="flex items-start gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        保留消费记录但删除单价后，历史记录会变为「未定价 (￥0)」。如需保持历史账单准确，建议选择上方「仅从列表隐藏」。
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={acting}
+                onClick={() => setDeleteTarget(null)}
+                className="h-8 rounded-lg border border-[var(--border-hairline)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={acting}
+                onClick={handleConfirmModelAction}
+                className={`h-8 rounded-lg px-3.5 text-xs font-medium text-white disabled:opacity-50 transition-colors ${
+                  deleteAction === "delete"
+                    ? "bg-rose-600 hover:bg-rose-700"
+                    : "bg-blue-600 hover:bg-blue-700"
+                }`}
+              >
+                {acting
+                  ? "处理中…"
+                  : deleteAction === "hide"
+                    ? "确认隐藏"
+                    : alsoDeleteRecords
+                      ? "确认删除单价与记录"
+                      : "确认删除单价"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

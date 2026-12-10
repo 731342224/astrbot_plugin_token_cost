@@ -208,6 +208,14 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(plugins_agg["records"]["total"], 1)
                 self.assertEqual(plugins_agg["records"]["items"][0]["id"], recent_id)
+
+                counts_by_model = await store.count_records_by_model()
+                self.assertEqual(counts_by_model.get("claude-sonnet-4.6"), 2)
+                self.assertEqual(counts_by_model.get("deepseek-chat"), 1)
+                deleted_ds = await store.delete_records_by_model("DEEPSEEK-CHAT")
+                self.assertEqual(deleted_ds, 1)
+                self.assertEqual(await store.count_records(), 2)
+                self.assertNotIn("deepseek-chat", await store.count_records_by_model())
             finally:
                 await store.close()
 

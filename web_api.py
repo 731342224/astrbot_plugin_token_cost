@@ -21,7 +21,7 @@ from .store import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_token_cost"
-PLUGIN_VERSION = "2.3.0"
+PLUGIN_VERSION = "2.4.0"
 
 
 def _resolve_include_bg(req: Any, pricing_cfg: dict[str, Any]) -> bool:
@@ -200,6 +200,12 @@ class TokenCostWebApi:
                 "Single conversation turn breakdown detail",
             ),
             (f"{prefix}/pricing", self.api_pricing, ["GET", "POST"], "Get or update model pricing and settings"),
+            (
+                f"{prefix}/models/delete",
+                self.api_delete_model,
+                ["POST"],
+                "Hide, restore, or delete a model pricing rule and optionally its records",
+            ),
         ]
         for route, handler, methods, desc in routes:
             reg(route, handler, methods, desc)
@@ -617,6 +623,7 @@ class TokenCostWebApi:
                     "include_background": body.get(
                         "include_background", current.get("include_background", False)
                     ),
+                    "hidden_models": body.get("hidden_models", current.get("hidden_models", [])),
                     "custom_pricing": body.get("custom_pricing", current["custom_pricing"]),
                 }
                 saved = await asyncio.to_thread(save_pricing_config, self.plugin.data_dir, merged)
@@ -635,6 +642,7 @@ class TokenCostWebApi:
             observed = await self.plugin.store.list_observed_models()
             configured_models = _collect_configured_models(self.plugin.context)
             stored_count = await self.plugin.store.count_records()
+            model_record_counts = await self.plugin.store.count_records_by_model()
             return _ok(
                 {
                     "currency": pricing_cfg["currency"],
@@ -643,8 +651,10 @@ class TokenCostWebApi:
                     "record_prompt_preview": bool(pricing_cfg.get("record_prompt_preview", True)),
                     "allocation_mode": str(pricing_cfg.get("allocation_mode") or "prefix_cache"),
                     "include_background": bool(pricing_cfg.get("include_background", False)),
+                    "hidden_models": list(pricing_cfg.get("hidden_models") or []),
                     "stored_records_count": stored_count,
                     "background_records_count": await self.plugin.store.count_background_records(),
+                    "model_record_counts": model_record_counts,
                     "custom_pricing": pricing_cfg["custom_pricing"],
                     "configured_models": configured_models,
                     "observed_models": sorted(set(observed)),
@@ -652,3 +662,83 @@ class TokenCostWebApi:
             )
         except Exception as e:
             return _err(f"单价配置操作失败: {e}")
+
+    async def api_delete_model(self, **kwargs: Any) -> dict[str, Any]:
+        """POST /models/delete {model, action: hide|delete|restore, delete_records?: bool, confirm?: bool}"""
+        try:
+            req = _get_request()
+            body = await _get_json_body(req)
+            if not isinstance(body, dict):
+                return _err("请求体格式错误")
+
+            model_key = str(body.get("model") or "").strip().lower()
+            if not model_key:
+                return _err("模型标识不能为空")
+
+            action = str(body.get("action") or "hide").strip().lower()
+            if action not in ("hide", "delete", "restore"):
+                return _err("无效的操作类型")
+
+            current = self.plugin.get_pricing_config()
+            custom_pricing = {
+                str(k).strip().lower(): v
+                for k, v in (current.get("custom_pricing") or {}).items()
+                if str(k).strip()
+            }
+            hidden_set = {
+                str(m).strip().lower()
+                for m in (current.get("hidden_models") or [])
+                if str(m).strip()
+            }
+            deleted_records = 0
+
+            if action == "restore":
+                hidden_set.discard(model_key)
+            elif action == "hide":
+                hidden_set.add(model_key)
+            else:
+                delete_records = bool(body.get("delete_records", False))
+                if delete_records and body.get("confirm") is not True:
+                    return _err("删除历史消费记录需要 confirm=true 二次确认")
+
+                custom_pricing.pop(model_key, None)
+                if delete_records:
+                    deleted_records = await self.plugin.store.delete_records_by_model(model_key)
+
+                configured_keys = {
+                    str(c.get("model") or "").strip().lower()
+                    for c in _collect_configured_models(self.plugin.context)
+                    if c.get("model")
+                }
+                observed_keys = {
+                    str(m or "").strip().lower()
+                    for m in await self.plugin.store.list_observed_models()
+                    if str(m or "").strip()
+                }
+                if model_key in configured_keys or model_key in observed_keys:
+                    hidden_set.add(model_key)
+                else:
+                    hidden_set.discard(model_key)
+
+            merged = {
+                "currency": current["currency"],
+                "usd_to_cny": current["usd_to_cny"],
+                "retain_days": current.get("retain_days", 60),
+                "record_prompt_preview": current.get("record_prompt_preview", True),
+                "allocation_mode": current.get("allocation_mode", "prefix_cache"),
+                "include_background": current.get("include_background", False),
+                "hidden_models": sorted(hidden_set),
+                "custom_pricing": custom_pricing,
+            }
+            saved = await asyncio.to_thread(save_pricing_config, self.plugin.data_dir, merged)
+            self.plugin.pricing_cfg = saved
+            return _ok(
+                {
+                    "model": model_key,
+                    "action": action,
+                    "deleted_records": deleted_records,
+                    "hidden_models": list(saved.get("hidden_models") or []),
+                }
+            )
+        except Exception as e:
+            return _err(f"模型操作失败: {e}")

@@ -11,6 +11,8 @@ import {
 import type {
   AllocationMode,
   CurrencyCode,
+  ModelActionPayload,
+  ModelActionResult,
   PluginFilterMode,
   PluginsResponse,
   PriceRule,
@@ -250,6 +252,7 @@ export function App() {
     record_prompt_preview: boolean;
     allocation_mode: AllocationMode;
     include_background: boolean;
+    hidden_models?: string[];
     custom_pricing: Record<string, PriceRule>;
   }) => {
     if (!bridge) return;
@@ -258,6 +261,15 @@ export function App() {
     setUsdToCny(payload.usd_to_cny);
     setIncludeBackground(payload.include_background);
     await loadPricing(bridge);
+  };
+
+  const handleModelAction = async (payload: ModelActionPayload): Promise<ModelActionResult> => {
+    if (!bridge) {
+      return { model: payload.model, action: payload.action, deleted_records: 0, hidden_models: [] };
+    }
+    const res = await apiPost<ModelActionResult>(bridge, "models/delete", payload);
+    await loadPricing(bridge);
+    return res;
   };
 
   const handleToggleBackground = async () => {
@@ -352,7 +364,7 @@ export function App() {
         includeBackground={includeBackground}
         onToggleBackground={handleToggleBackground}
         isDevMock={isDevMock}
-        version={summary?.plugin_version || "2.3.0"}
+        version={summary?.plugin_version || "2.4.0"}
       />
 
       <main className="mx-auto max-w-[1380px] px-4 py-5 sm:px-6">
@@ -454,7 +466,7 @@ export function App() {
         )}
 
         {activeTab === "pricing" && (
-          <PricingView data={pricing} onSave={handleSavePricing} />
+          <PricingView data={pricing} onSave={handleSavePricing} onModelAction={handleModelAction} />
         )}
       </main>
 

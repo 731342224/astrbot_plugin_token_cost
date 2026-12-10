@@ -108,6 +108,7 @@ const mockState: {
   record_prompt_preview: boolean;
   allocation_mode: AllocationMode;
   include_background: boolean;
+  hidden_models: string[];
   custom_pricing: Record<string, PriceRule>;
 } = {
   currency: "CNY",
@@ -116,6 +117,7 @@ const mockState: {
   record_prompt_preview: true,
   allocation_mode: "prefix_cache",
   include_background: false,
+  hidden_models: [],
   custom_pricing: {
     "deepseek-chat": {
       input: 2.0,
@@ -503,7 +505,7 @@ export function createDevMockBridge(): PluginBridge {
           include_background: String(params?.include_bg || "") === "1" || (String(params?.include_bg || "") !== "0" && mockState.include_background),
           stored_records_count: 223,
           background_records_count: 18,
-          plugin_version: "2.3.0",
+          plugin_version: "2.4.0",
           timezone: "Asia/Shanghai",
           last_updated: new Date().toISOString(),
           kpis: {
@@ -810,6 +812,11 @@ export function createDevMockBridge(): PluginBridge {
         return { success: true, data: { ...found, currency: mockState.currency, usd_to_cny: mockState.usd_to_cny } };
       }
       if (endpoint === "pricing") {
+        const counts: Record<string, number> = {};
+        for (const r of MOCK_RECORDS) {
+          const mk = (r.model || "").trim().toLowerCase();
+          if (mk) counts[mk] = (counts[mk] || 0) + 1;
+        }
         const resp: PricingResponse = {
           currency: mockState.currency,
           usd_to_cny: mockState.usd_to_cny,
@@ -817,8 +824,10 @@ export function createDevMockBridge(): PluginBridge {
           record_prompt_preview: mockState.record_prompt_preview,
           allocation_mode: mockState.allocation_mode,
           include_background: mockState.include_background,
-          stored_records_count: 223,
-          background_records_count: 18,
+          hidden_models: mockState.hidden_models,
+          stored_records_count: MOCK_RECORDS.length,
+          background_records_count: MOCK_RECORDS.filter((r) => r.source_type === "background").length,
+          model_record_counts: counts,
           custom_pricing: mockState.custom_pricing,
           configured_models: [
             { model: "deepseek-chat", provider_id: "deepseek_main", supplier: "DeepSeek" },
@@ -841,6 +850,48 @@ export function createDevMockBridge(): PluginBridge {
         MOCK_RECORDS.splice(0, MOCK_RECORDS.length);
         return { success: true, data: { deleted: count } };
       }
+      if (endpoint === "models/delete" && body && typeof body === "object") {
+        const b = body as {
+          model?: string;
+          action?: "hide" | "delete" | "restore";
+          delete_records?: boolean;
+          confirm?: boolean;
+        };
+        const mk = String(b.model || "").trim().toLowerCase();
+        if (!mk) return { success: false, error: "模型标识不能为空" };
+        const act = b.action || "hide";
+        let deletedRecords = 0;
+        const hiddenSet = new Set(mockState.hidden_models);
+        if (act === "restore") {
+          hiddenSet.delete(mk);
+        } else if (act === "hide") {
+          hiddenSet.add(mk);
+        } else {
+          if (b.delete_records && b.confirm !== true) {
+            return { success: false, error: "删除历史消费记录需要 confirm=true 二次确认" };
+          }
+          delete mockState.custom_pricing[mk];
+          if (b.delete_records) {
+            for (let i = MOCK_RECORDS.length - 1; i >= 0; i -= 1) {
+              if ((MOCK_RECORDS[i].model || "").trim().toLowerCase() === mk) {
+                MOCK_RECORDS.splice(i, 1);
+                deletedRecords += 1;
+              }
+            }
+          }
+          hiddenSet.add(mk);
+        }
+        mockState.hidden_models = Array.from(hiddenSet).sort();
+        return {
+          success: true,
+          data: {
+            model: mk,
+            action: act,
+            deleted_records: deletedRecords,
+            hidden_models: mockState.hidden_models,
+          },
+        };
+      }
       if (endpoint === "pricing" && body && typeof body === "object") {
         const b = body as Partial<PricingResponse>;
         if (b.currency === "CNY" || b.currency === "USD") mockState.currency = b.currency;
@@ -854,6 +905,9 @@ export function createDevMockBridge(): PluginBridge {
         }
         if (typeof b.include_background === "boolean") {
           mockState.include_background = b.include_background;
+        }
+        if (Array.isArray(b.hidden_models)) {
+          mockState.hidden_models = b.hidden_models;
         }
         if (b.custom_pricing) mockState.custom_pricing = b.custom_pricing;
         return { success: true, data: { ...mockState } };

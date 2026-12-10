@@ -27,6 +27,13 @@ def _fallback_tz() -> tzinfo:
         return timezone(timedelta(hours=8), name="Asia/Shanghai")
 
 
+def _sanitize_hidden_models(raw: Any) -> list[str]:
+    """Normalize and deduplicate hidden model keys."""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    return sorted({str(x).strip().lower() for x in raw if str(x or "").strip()})
+
+
 def normalize_model_name(model: str | None) -> str:
     """Normalize a model identifier by removing vendor prefixes and noise suffixes."""
     raw = str(model or "").strip().lower()
@@ -372,6 +379,7 @@ def default_pricing_config(schema_cfg: dict[str, Any] | None = None) -> dict[str
         "record_prompt_preview": record_prompt_preview,
         "allocation_mode": alloc_mode,
         "include_background": include_background,
+        "hidden_models": _sanitize_hidden_models(cfg.get("hidden_models")),
         "custom_pricing": {},
     }
 
@@ -410,6 +418,8 @@ def load_pricing_config(
             base["allocation_mode"] = raw_alloc
         if "include_background" in raw and isinstance(raw["include_background"], bool):
             base["include_background"] = raw["include_background"]
+        if "hidden_models" in raw:
+            base["hidden_models"] = _sanitize_hidden_models(raw.get("hidden_models"))
         custom_raw = raw.get("custom_pricing")
         if isinstance(custom_raw, dict):
             clean_map: dict[str, dict[str, Any]] = {}

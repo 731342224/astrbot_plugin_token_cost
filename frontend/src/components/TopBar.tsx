@@ -48,7 +48,7 @@ export function TopBar({
   includeBackground,
   onToggleBackground,
   isDevMock,
-  version = "2.3.0",
+  version = "2.4.0",
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)]">

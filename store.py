@@ -362,6 +362,38 @@ class TurnStore:
 
             return await asyncio.to_thread(_models)
 
+    async def count_records_by_model(self) -> dict[str, int]:
+        """Return stored record counts grouped by lowercased model identifier."""
+        async with self._lock:
+            def _counts() -> dict[str, int]:
+                conn = self._ensure_conn_sync()
+                rows = conn.execute(
+                    "SELECT LOWER(TRIM(model)) AS m, COUNT(*) AS cnt FROM turn_records WHERE TRIM(model) != '' GROUP BY LOWER(TRIM(model))"
+                ).fetchall()
+                return {str(r["m"]): int(r["cnt"] or 0) for r in rows if r["m"]}
+
+            return await asyncio.to_thread(_counts)
+
+    async def delete_records_by_model(self, model: str) -> int:
+        """Delete all stored turn records matching a model name (case-insensitive) and reclaim space."""
+        key = str(model or "").strip().lower()
+        if not key:
+            return 0
+        async with self._lock:
+            def _delete() -> int:
+                conn = self._ensure_conn_sync()
+                cur = conn.execute("DELETE FROM turn_records WHERE LOWER(TRIM(model)) = ?", (key,))
+                conn.commit()
+                deleted = int(cur.rowcount or 0)
+                if deleted > 0:
+                    try:
+                        conn.execute("VACUUM")
+                    except Exception:
+                        pass
+                return deleted
+
+            return await asyncio.to_thread(_delete)
+
     async def count_records(self, *, include_background: bool = True) -> int:
         async with self._lock:
             def _count() -> int:

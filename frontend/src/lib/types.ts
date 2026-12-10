@@ -431,9 +431,25 @@ export interface PricingResponse {
   record_prompt_preview: boolean;
   allocation_mode: AllocationMode;
   include_background: boolean;
+  hidden_models?: string[];
   stored_records_count: number;
   background_records_count?: number;
+  model_record_counts?: Record<string, number>;
   custom_pricing: Record<string, PriceRule>;
   configured_models: ConfiguredModelInfo[];
   observed_models: string[];
+}
+
+export interface ModelActionPayload {
+  model: string;
+  action: "hide" | "delete" | "restore";
+  delete_records?: boolean;
+  confirm?: boolean;
+}
+
+export interface ModelActionResult {
+  model: string;
+  action: "hide" | "delete" | "restore";
+  deleted_records: number;
+  hidden_models: string[];
 }
