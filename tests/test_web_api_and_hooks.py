@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import sys
 import tempfile
@@ -370,7 +371,7 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 stub_web.request = SimpleNamespace(query={"range": "today"}, method="GET")
                 summary_res = await plugin.web_api.api_summary()
                 self.assertTrue(summary_res["success"])
-                self.assertEqual(summary_res["data"]["plugin_version"], "2.4.0")
+                self.assertEqual(summary_res["data"]["plugin_version"], "2.4.1")
                 self.assertEqual(summary_res["data"]["kpis"]["calls"], 2)
                 self.assertEqual(summary_res["data"]["kpis"]["tool_calls"], 1)
                 self.assertEqual(summary_res["data"]["background_records_count"], 1)
@@ -670,6 +671,89 @@ class WebApiAndHooksTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(getattr(ctx.provider.text_chat_stream, "_token_cost_prov_wrapped", False))
                 stub_core_handler.star_handlers_registry._items = []
                 stub_core_star.star_map.clear()
+
+    async def test_partial_hook_preserve_and_hot_reload_no_double_bind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_star.StarTools._dir = Path(tmp)
+
+            class _MemeSender:
+                async def inject_meme_prompt(self, event, req):
+                    req.system_prompt += "\n[meme] 允许发表情包"
+
+            class _AsyncGenSender:
+                async def stream_hook(self, event, req):
+                    req.extra_user_content_parts.append(SimpleNamespace(type="text", text="[gen] 补充"))
+                    yield "ok"
+
+            meme_inst = _MemeSender()
+            gen_inst = _AsyncGenSender()
+
+            # Case 1: Pre-bound functools.partial coroutine + async-gen (typical loaded AstrBot plugins)
+            orig_meme_partial = functools.partial(_MemeSender.inject_meme_prompt, meme_inst)
+            orig_gen_partial = functools.partial(_AsyncGenSender.stream_hook, gen_inst)
+            h_meme = SimpleNamespace(
+                handler_module_path="packages.meme_manager.main",
+                handler=orig_meme_partial,
+            )
+            h_gen = SimpleNamespace(
+                handler_module_path="packages.astrbot_plugin_gen2.main",
+                handler=orig_gen_partial,
+            )
+            # Case 2: Unbound method wrapped first, then bound via partial by AstrBot later
+            h_late_bind = SimpleNamespace(
+                handler_module_path="packages.astrbot_plugin_late.main",
+                handler=_MemeSender.inject_meme_prompt,
+            )
+
+            stub_core_handler.star_handlers_registry._items = [h_meme, h_gen, h_late_bind]
+            ctx = _FakeContext()
+            plugin = Main(ctx)
+            await plugin.initialize()
+            try:
+                # Case 1 must preserve functools.partial outer wrapper and exact inner types
+                self.assertIsInstance(h_meme.handler, functools.partial)
+                self.assertIsInstance(h_gen.handler, functools.partial)
+                self.assertTrue(inspect.isasyncgenfunction(h_gen.handler.func))
+
+                # Simulate AstrBot reload loop re-checking `isinstance(h.handler, functools.partial)`
+                for h, inst in ((h_meme, meme_inst), (h_gen, gen_inst)):
+                    if not isinstance(h.handler, functools.partial):
+                        h.handler = functools.partial(h.handler, inst)
+                # Case 2: AstrBot binds unbound wrapped handler via functools.partial later
+                if not isinstance(h_late_bind.handler, functools.partial):
+                    h_late_bind.handler = functools.partial(h_late_bind.handler, meme_inst)
+
+                # Repeated wrapping across reloads must NOT double-wrap
+                plugin._ensure_plugin_hooks_wrapped()
+
+                event = SimpleNamespace(unified_msg_origin="telegram:FriendMessage:42", plain_result=lambda t: t)
+                req = SimpleNamespace(
+                    prompt="hi",
+                    image_urls=[],
+                    audio_urls=[],
+                    system_prompt="base",
+                    contexts=[],
+                    func_tool=None,
+                    extra_user_content_parts=[],
+                )
+                await plugin.on_llm_request_head(event, req)
+                # Calls must execute cleanly with exact 3 args (no double-self TypeError!)
+                await h_meme.handler(event, req)
+                out = [x async for x in h_gen.handler(event, req)]
+                self.assertEqual(out, ["ok"])
+                await h_late_bind.handler(event, req)
+                await plugin.on_llm_request_tail(event, req)
+
+                self.assertGreater(event._token_cost_attr["plugin_injected"], 0)
+            finally:
+                await plugin.terminate()
+                # Originals and late-bound partial instances must be restored intact
+                self.assertIs(h_meme.handler, orig_meme_partial)
+                self.assertIs(h_gen.handler, orig_gen_partial)
+                self.assertIsInstance(h_late_bind.handler, functools.partial)
+                self.assertIs(h_late_bind.handler.func, _MemeSender.inject_meme_prompt)
+                self.assertEqual(h_late_bind.handler.args, (meme_inst,))
+                stub_core_handler.star_handlers_registry._items = []
 
 
 if __name__ == "__main__":

@@ -4,6 +4,15 @@
 
 ---
 
+## [2.4.1]
+
+### 修复与稳定性
+- **修复热更新/热重载插件时触发第三方插件钩子双层绑定 `self` 报错（`main.py`）**：
+  - 修复包裹带有 `functools.partial(method, self)` 的 `OnLLMRequestEvent` 钩子时丢失 `partial` 外壳的问题，避免 AstrBot 在插件重载时误判为未绑定并再次套入第二个 `self` 参数（导致 `takes 3 positional arguments but 4 were given` 异常，如 `meme_manager.inject_meme_prompt`）；
+  - 增强防重复包裹检测 `_is_hook_wrapped`，递归穿透 `functools.partial` 与 `__wrapped__`，并确保卸载还原时保留绑定关系。
+
+---
+
 ## [2.4.0]
 
 ### 模型隐藏、单价删除与历史记录精准清理

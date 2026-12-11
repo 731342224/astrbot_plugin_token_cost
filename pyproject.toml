@@ -1,6 +1,6 @@
 [project]
 name = "astrbot_plugin_token_cost"
-version = "2.4.0"
+version = "2.4.1"
 description = "Lightweight Token cost & full-chain attribution dashboard plugin for AstrBot"
 readme = "README.md"
 requires-python = ">=3.10"

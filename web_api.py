@@ -21,7 +21,7 @@ from .store import (
 )
 
 PLUGIN_NAME = "astrbot_plugin_token_cost"
-PLUGIN_VERSION = "2.4.0"
+PLUGIN_VERSION = "2.4.1"
 
 
 def _resolve_include_bg(req: Any, pricing_cfg: dict[str, Any]) -> bool:

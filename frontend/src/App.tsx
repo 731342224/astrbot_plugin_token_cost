@@ -364,7 +364,7 @@ export function App() {
         includeBackground={includeBackground}
         onToggleBackground={handleToggleBackground}
         isDevMock={isDevMock}
-        version={summary?.plugin_version || "2.4.0"}
+        version={summary?.plugin_version || "2.4.1"}
       />
 
       <main className="mx-auto max-w-[1380px] px-4 py-5 sm:px-6">

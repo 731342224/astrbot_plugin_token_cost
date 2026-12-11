@@ -4,7 +4,7 @@
   <img src="logo.png" alt="Token Cost Logo" width="128" height="128">
 </p>
 
-一款面向最新 **AstrBot（v4.30.x，兼容 >=4.25.5）** 的**轻量级 Token 花费统计与全链路 10 维构成拆解**插件（`v2.4.0`）。  
+一款面向最新 **AstrBot（v4.30.x，兼容 >=4.25.5）** 的**轻量级 Token 花费统计与全链路 10 维构成拆解**插件（`v2.4.1`）。  
 通过轻量可逆的底层 Provider 观测结合只读上下文快照，实现**聊天回复、对话内多轮工具调用、以及可选的后台插件调用 100% 全覆盖记录**，把每一笔真实花费直观呈现在 WebUI 侧边栏面板中。  
 项目仓库：<https://github.com/731342224/astrbot_plugin_token_cost>
 
@@ -66,4 +66,4 @@ npm run build     # 重新编译并输出静态资源到 views/dashboard/
 
 ## 更新日志
 
-完整的版本变更记录（`v1.0.0` – `v2.4.0`）请查看 [CHANGELOG.md](CHANGELOG.md)。
+完整的版本变更记录（`v1.0.0` – `v2.4.1`）请查看 [CHANGELOG.md](CHANGELOG.md)。

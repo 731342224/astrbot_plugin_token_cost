@@ -54,7 +54,7 @@ class Main(Star):
         self.store = TurnStore(self.data_dir / "token_cost.db")
         self.web_api = TokenCostWebApi(self)
         self._pending_snapshots: dict[int, dict[str, int]] = {}
-        self._wrapped_handlers: list[tuple[Any, Any]] = []
+        self._wrapped_handlers: list[tuple[Any, Any, Any, bool]] = []
         self._wrapped_providers: list[tuple[Any, str, Any]] = []
         self._last_prune_ts: float = 0.0
 
@@ -347,6 +347,21 @@ class Main(Star):
         except Exception:
             pass
 
+    @staticmethod
+    def _is_hook_wrapped(fn: Any) -> bool:
+        """Walk partial / __wrapped__ layers to avoid double-wrapping across plugin hot-reloads."""
+        cur = fn
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if getattr(cur, "_token_cost_wrapped", False):
+                return True
+            if isinstance(cur, functools.partial):
+                cur = cur.func
+            else:
+                cur = getattr(cur, "__wrapped__", None)
+        return False
+
     def _ensure_plugin_hooks_wrapped(self) -> None:
         """Non-invasively wrap OnLLMRequestEvent handlers to measure per-plugin injection."""
         try:
@@ -374,19 +389,24 @@ class Main(Star):
                 ):
                     continue
                 orig = getattr(h, "handler", None)
-                if orig is None or getattr(orig, "_token_cost_wrapped", False):
+                if orig is None or self._is_hook_wrapped(orig):
+                    continue
+
+                is_partial = isinstance(orig, functools.partial)
+                raw_fn = orig.func if is_partial else orig
+                if raw_fn is None or not callable(raw_fn) or self._is_hook_wrapped(raw_fn):
                     continue
 
                 plugin_name, display_name = self._resolve_plugin_identity(mod_path)
                 recorder = self._record_plugin_delta
                 extractor = self._extract_event_and_req
 
-                if inspect.isasyncgenfunction(orig):
+                if inspect.isasyncgenfunction(raw_fn):
 
-                    @functools.wraps(orig)
+                    @functools.wraps(raw_fn)
                     async def _instrumented_gen(
                         *args: Any,
-                        _orig: Any = orig,
+                        _orig: Any = raw_fn,
                         _pname: str = plugin_name,
                         _dname: str = display_name,
                         _rec: Any = recorder,
@@ -406,13 +426,13 @@ class Main(Star):
                         finally:
                             _rec(event, req, before, _pname, _dname)
 
-                    wrapped: Any = _instrumented_gen
+                    wrapped_fn: Any = _instrumented_gen
                 else:
 
-                    @functools.wraps(orig)
+                    @functools.wraps(raw_fn)
                     async def _instrumented_coro(
                         *args: Any,
-                        _orig: Any = orig,
+                        _orig: Any = raw_fn,
                         _pname: str = plugin_name,
                         _dname: str = display_name,
                         _rec: Any = recorder,
@@ -432,21 +452,48 @@ class Main(Star):
                         _rec(event, req, before, _pname, _dname)
                         return res
 
-                    wrapped = _instrumented_coro
+                    wrapped_fn = _instrumented_coro
 
-                wrapped._token_cost_wrapped = True  # type: ignore[attr-defined]
-                wrapped._token_cost_orig = orig  # type: ignore[attr-defined]
-                h.handler = wrapped
-                self._wrapped_handlers.append((h, orig))
+                wrapped_fn._token_cost_wrapped = True  # type: ignore[attr-defined]
+                wrapped_fn._token_cost_orig = raw_fn  # type: ignore[attr-defined]
+
+                if is_partial:
+                    # Keep functools.partial outer wrapper so AstrBot StarManager recognizes it as already bound.
+                    final_handler: Any = functools.partial(
+                        wrapped_fn, *orig.args, **(orig.keywords or {})
+                    )
+                    try:
+                        final_handler._token_cost_wrapped = True  # type: ignore[attr-defined]
+                        final_handler._token_cost_orig = orig  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                else:
+                    final_handler = wrapped_fn
+
+                h.handler = final_handler
+                self._wrapped_handlers.append((h, orig, raw_fn, is_partial))
             except Exception:
                 continue
 
     def _unwrap_plugin_hooks(self) -> None:
         """Restore all wrapped OnLLMRequestEvent handlers on plugin unload."""
-        for h, orig in self._wrapped_handlers:
+        for h, orig, raw_fn, was_partial in self._wrapped_handlers:
             try:
                 cur = getattr(h, "handler", None)
-                if getattr(cur, "_token_cost_wrapped", False):
+                if cur is None or not self._is_hook_wrapped(cur):
+                    continue
+                if isinstance(cur, functools.partial):
+                    if (
+                        was_partial
+                        and cur.args == orig.args
+                        and (cur.keywords or {}) == (orig.keywords or {})
+                    ):
+                        h.handler = orig
+                    else:
+                        h.handler = functools.partial(
+                            raw_fn, *cur.args, **(cur.keywords or {})
+                        )
+                else:
                     h.handler = orig
             except Exception:
                 pass

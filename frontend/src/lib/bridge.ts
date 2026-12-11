@@ -505,7 +505,7 @@ export function createDevMockBridge(): PluginBridge {
           include_background: String(params?.include_bg || "") === "1" || (String(params?.include_bg || "") !== "0" && mockState.include_background),
           stored_records_count: 223,
           background_records_count: 18,
-          plugin_version: "2.4.0",
+          plugin_version: "2.4.1",
           timezone: "Asia/Shanghai",
           last_updated: new Date().toISOString(),
           kpis: {
